@@ -94,6 +94,8 @@ The included PostgreSQL volume is persistent. Replace local placeholder secrets 
 
 The root `render.yaml` defines a free preview deployment of the combined PWA/API web service and PostgreSQL database. To create it, connect this GitHub repository to Render and create a Blueprint from the repository's `main` branch. Render assigns the app an HTTPS `onrender.com` URL; no custom domain is needed. The service deploys from Git pushes after it is linked.
 
+`DATABASE_URL` is intentionally not synced from the Render database resource. Set it in the Render Dashboard to the PostgreSQL connection string for the database you want the API to use, and keep the value private.
+
 This Blueprint is for preview only. Render's free web service can sleep when idle, and its free PostgreSQL database expires after 30 days. Do not store real business data in this preview. The preview starts without Google sign-in; configure production OAuth only after choosing persistent paid hosting and confirming the app URL. For Google OAuth, use that URL as the authorized JavaScript origin and set its `/api/v1/auth/google/callback` path as the authorized redirect URI.
 
 ## Verification
