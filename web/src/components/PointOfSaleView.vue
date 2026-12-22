@@ -8,20 +8,26 @@ import {
   CheckCircle2,
   ChevronUp,
   Delete,
-  Image as ImageIcon,
   LayoutGrid,
   List,
   Lock,
   Minus,
   Plus,
   Printer,
+  RefreshCw,
   Search,
   Share2,
   ShoppingCart,
   Trash2,
   X,
+  Zap,
 } from '@lucide/vue'
-import type { IScannerControls } from '@zxing/browser'
+import {
+  findProductByScannedCode,
+  startBarcodeScanner,
+  type BarcodeScannerCapabilities,
+  type BarcodeScannerSession,
+} from '../utils/barcodeScanner'
 import { apiRequest, formatDate, formatMoney, formatQuantity, formatTime, readCachedGet, readOnlinePrefs, type Product, type Sale } from '../api'
 import MobileReceiptShare from './MobileReceiptShare.vue'
 import { isTouchDevice } from '../utils/device'
@@ -29,11 +35,10 @@ import { usePhoneBreakpoint, useTabletBreakpoint } from '../utils/breakpoints'
 import { escapeHtml, openPrintDocument, receiptNumber, shortSaleId } from '../utils/reporting'
 import { useBottomSheetDrag } from '../utils/useBottomSheetDrag'
 import {
-  getDefaultBluetoothPrinter,
-  buildEscPosReceipt,
-  sendToBluetoothPrinter,
-  autoConnectSavedBluetoothPrinter,
-} from '../utils/bluetoothPrinter'
+  autoConnectSavedDirectPrinters,
+  getDefaultDirectPrinter,
+  printSaleToDirectPrinter,
+} from '../utils/directPrinter'
 
 type CartItem = {
   product: Product
@@ -61,7 +66,7 @@ type ShopReceiptSettings = {
   receiptShowPhone: boolean
 }
 
-const props = defineProps<{ currency: string; shopName: string; role: string }>()
+const props = defineProps<{ currency: string; shopName: string; role: string; sidebarCollapsed: boolean }>()
 const products = ref<Product[]>([])
 const cart = ref<CartItem[]>([])
 const mobileCartOpen = ref(false)
@@ -78,11 +83,25 @@ let lastScannedTime = 0
 const shareSale = ref<Sale | null>(null)
 const { isPhone } = usePhoneBreakpoint()
 const { isTablet } = useTabletBreakpoint()
-let cameraControls: IScannerControls | null = null
+let cameraControls: BarcodeScannerSession | null = null
 let cameraSession = 0
+const cameraCaps = ref<BarcodeScannerCapabilities>({
+  torchSupported: false,
+  torchOn: false,
+  zoomSupported: false,
+  zoomMin: 1,
+  zoomMax: 1,
+  zoomCurrent: 1,
+  zoomPresets: [],
+  canSwitchCamera: false,
+  activeCameraLabel: '',
+  usingNativeDetector: false,
+})
+const cameraFocusRing = ref<{ x: number; y: number; id: number } | null>(null)
+let focusRingTimer: ReturnType<typeof setTimeout> | null = null
 const search = ref('')
 const searchInputRef = ref<HTMLInputElement | null>(null)
-const searchPlaceholder = computed(() => isPhone.value || isTablet.value ? 'Search products' : 'Scan barcode or search products...')
+const searchPlaceholder = computed(() => isPhone.value || isTablet.value ? 'Search products' : 'Scan or search...')
 let savedViewMode = (typeof localStorage !== 'undefined' ? localStorage.getItem('cm_pos_view_mode') : null) as 'list' | 'grid' | null
 const viewMode = ref<'list' | 'grid'>(
   isPhone.value || isTablet.value ? 'grid' : savedViewMode === 'list' ? 'list' : 'grid',
@@ -96,7 +115,7 @@ function setViewMode(mode: 'list' | 'grid') {
   } catch {}
 }
 
-watch([isPhone, isTablet], ([phone, tablet]) => {
+watch([isPhone, isTablet, () => props.sidebarCollapsed], ([phone, tablet]) => {
   updatePosGridColumns()
   if (phone || tablet) {
     viewMode.value = 'grid'
@@ -113,6 +132,11 @@ watch([isPhone, isTablet], ([phone, tablet]) => {
 
 const paymentMethod = ref<'cash' | 'mobile_money' | 'card'>('cash')
 const discountAmount = ref<number | ''>('')
+const discountSupervisorUnlocked = ref(false)
+const showDiscountPinDialog = ref(false)
+const discountPinEntry = ref('')
+const approvedDiscountPin = ref('')
+const verifyingDiscountPin = ref(false)
 const amountTendered = ref<number | ''>('')
 const loading = ref(true)
 const submitting = ref(false)
@@ -150,16 +174,67 @@ function triggerSuccessToast(message: string) {
   }, 3500)
 }
 
-const canApplyDiscount = computed(() => {
-  const role = String(props.role || '').toLowerCase()
-  return role === 'owner' || role === 'manager' || role === 'administrator'
-})
 const prefsTick = ref(0)
 const onlinePrefs = computed(() => {
   void prefsTick.value
   return readOnlinePrefs()
 })
+const discountPinRequired = computed(() => onlinePrefs.value.applicationSettings?.requirePinForDiscounts === true)
+const normalizedRole = computed(() => String(props.role || '').toLowerCase())
+const cashierNeedsDiscountPin = computed(() => normalizedRole.value === 'cashier' && discountPinRequired.value)
+const canApplyDiscount = computed(() => {
+  if (normalizedRole.value === 'owner' || normalizedRole.value === 'manager' || normalizedRole.value === 'administrator') return true
+  if (normalizedRole.value === 'cashier') return !discountPinRequired.value || discountSupervisorUnlocked.value
+  return false
+})
 const shouldShowPosImages = computed(() => isPhone.value || onlinePrefs.value.applicationSettings?.showPosImages !== false)
+
+watch(discountPinRequired, (required) => {
+  if (!required) {
+    discountSupervisorUnlocked.value = false
+    approvedDiscountPin.value = ''
+    discountPinEntry.value = ''
+    showDiscountPinDialog.value = false
+  }
+})
+
+function appendDiscountPinDigit(digit: number) {
+  if (discountPinEntry.value.length < 4) discountPinEntry.value += String(digit)
+}
+
+function clearDiscountPinEntry() {
+  discountPinEntry.value = ''
+}
+
+function deleteDiscountPinDigit() {
+  discountPinEntry.value = discountPinEntry.value.slice(0, -1)
+}
+
+async function verifyDiscountPin() {
+  if (discountPinEntry.value.length !== 4 || verifyingDiscountPin.value) return
+  verifyingDiscountPin.value = true
+  try {
+    const result = await apiRequest<{ valid: boolean }>('/settings/verify-discount-pin', {
+      method: 'POST',
+      body: { pin: discountPinEntry.value },
+    })
+    if (!result.valid) {
+      discountPinEntry.value = ''
+      triggerErrorToast('Invalid supervisor PIN.')
+      return
+    }
+    approvedDiscountPin.value = discountPinEntry.value
+    discountSupervisorUnlocked.value = true
+    discountPinEntry.value = ''
+    showDiscountPinDialog.value = false
+    triggerSuccessToast('Supervisor verified. Discount unlocked.')
+  } catch (reason) {
+    triggerErrorToast(reason instanceof Error ? reason.message : 'Could not verify the supervisor PIN.')
+    discountPinEntry.value = ''
+  } finally {
+    verifyingDiscountPin.value = false
+  }
+}
 
 
 
@@ -210,13 +285,7 @@ function updatePosGridColumns() {
   } else if (isTablet.value) {
     posGridColumns.value = window.innerWidth >= 768 ? 4 : 3
   } else {
-    const containerWidth = posGridRef.value?.clientWidth
-    if (containerWidth && containerWidth > 0) {
-      const computedCols = Math.floor((containerWidth - 24 + 12) / (165 + 12))
-      posGridColumns.value = Math.max(3, Math.min(8, computedCols))
-    } else {
-      posGridColumns.value = window.innerWidth >= 1440 ? 5 : window.innerWidth >= 1200 ? 4 : 3
-    }
+    posGridColumns.value = props.sidebarCollapsed ? 4 : 3
   }
 }
 
@@ -282,8 +351,12 @@ const tenderedValue = computed(() => {
 })
 
 const changeDue = computed(() => Math.round((tenderedValue.value - payableTotal.value) * 100) / 100)
-const tenderValid = computed(() => paymentMethod.value !== 'cash' || amountTendered.value === '' || tenderedValue.value >= payableTotal.value)
+const tenderValid = computed(() => amountTendered.value === '' || tenderedValue.value >= payableTotal.value)
 const cartUnits = computed(() => cart.value.reduce((sum, item) => sum + item.quantity, 0))
+
+watch(paymentMethod, () => {
+  amountTendered.value = ''
+})
 
 async function loadProducts() {
   const cachedProducts = readCachedGet<{ products: Product[] }>('/products')
@@ -324,7 +397,7 @@ function getStockStatusClass(product: Product) {
 
 function getStockStatusText(product: Product) {
   const qty = formatQuantity(product.quantity)
-  if (product.quantity <= 0) return 'Out of Stock'
+  if (product.quantity <= 0) return `Out of Stock (${qty})`
   if (product.quantity <= product.minStock) return `Low Stock (${qty})`
   return `In Stock (${qty})`
 }
@@ -350,13 +423,9 @@ function addToCart(product: Product): boolean {
 }
 
 function addScannedProduct(code: string) {
-  const lowered = code.toLowerCase()
-  const match = products.value.find(product =>
-    (product.barcode && product.barcode.toLowerCase() === lowered)
-    || product.sku.toLowerCase() === lowered,
-  )
+  const match = findProductByScannedCode(products.value, code)
   if (!match) {
-    triggerErrorToast(`Barcode not found: "${code}"`)
+    triggerErrorToast(`Code not found: "${code}"`)
     return
   }
   playScannerBeep()
@@ -383,26 +452,21 @@ async function openBarcodeCamera() {
   try {
     await nextTick()
     if (!cameraVideo.value) throw new Error('The camera preview could not be opened.')
-    const { BrowserMultiFormatReader } = await import('@zxing/browser')
-    const reader = new BrowserMultiFormatReader()
-    const controls = await reader.decodeFromConstraints(
-      { audio: false, video: { facingMode: { ideal: 'environment' } } },
-      cameraVideo.value,
-      result => {
-        if (!result || session !== cameraSession || !cameraOpen.value) return
-        const code = result.getText().trim()
-        if (!code) return
+    const controls = await startBarcodeScanner({
+      video: cameraVideo.value,
+      onCapabilitiesChange: (caps) => {
+        cameraCaps.value = caps
+      },
+      onResult: (code) => {
+        if (!code || session !== cameraSession || !cameraOpen.value) return
 
         const now = Date.now()
-        // Prevent duplicate burst scans of the same code within 1.8 seconds
-        if (code === lastScannedBarcode && now - lastScannedTime < 1800) return
+        // Prevent duplicate burst scans of the same code within 1.4 seconds
+        if (code === lastScannedBarcode && now - lastScannedTime < 1400) return
         lastScannedBarcode = code
         lastScannedTime = now
 
-        const match = products.value.find(product =>
-          (product.barcode && product.barcode.toLowerCase() === code.toLowerCase())
-          || product.sku.toLowerCase() === code.toLowerCase(),
-        )
+        const match = findProductByScannedCode(products.value, code)
 
         if (match) {
           playScannerBeep()
@@ -412,14 +476,14 @@ async function openBarcodeCamera() {
           triggerSuccessToast(`${match.name} added to cart.`)
         } else {
           cameraLastScannedItem.value = `⚠ Not found: ${code}`
-          triggerErrorToast(`Barcode not found: "${code}"`)
+          triggerErrorToast(`Code not found: "${code}"`)
         }
 
         if (!continuousScanMode.value) {
           closeBarcodeCamera()
         }
       },
-    )
+    })
     if (session !== cameraSession || !cameraOpen.value) controls.stop()
     else cameraControls = controls
   } catch (reason) {
@@ -442,9 +506,48 @@ function closeBarcodeCamera() {
   cameraControls = null
   cameraScannedCount.value = 0
   cameraLastScannedItem.value = ''
+  cameraFocusRing.value = null
+  if (focusRingTimer) {
+    clearTimeout(focusRingTimer)
+    focusRingTimer = null
+  }
   const stream = cameraVideo.value?.srcObject
   if (stream instanceof MediaStream) stream.getTracks().forEach(track => track.stop())
   if (cameraVideo.value) cameraVideo.value.srcObject = null
+}
+
+function handleCameraTapToFocus(event: MouseEvent) {
+  const target = event.currentTarget as HTMLElement | null
+  if (!target || !cameraControls) return
+  const rect = target.getBoundingClientRect()
+  if (rect.width <= 0 || rect.height <= 0) return
+  const x = event.clientX - rect.left
+  const y = event.clientY - rect.top
+  cameraFocusRing.value = { x, y, id: Date.now() }
+  if (focusRingTimer) clearTimeout(focusRingTimer)
+  focusRingTimer = setTimeout(() => {
+    cameraFocusRing.value = null
+  }, 750)
+  void cameraControls.refocus(x / rect.width, y / rect.height)
+}
+
+async function toggleCameraTorch() {
+  if (!cameraControls) return
+  await cameraControls.setTorch(!cameraCaps.value.torchOn)
+}
+
+async function selectCameraZoom(zoom: number) {
+  if (!cameraControls) return
+  await cameraControls.setZoom(zoom)
+}
+
+async function cycleRearCamera() {
+  if (!cameraControls) return
+  try {
+    await cameraControls.switchCamera()
+  } catch {
+    // ignore camera switch failure
+  }
 }
 
 function openReceiptShare(sale: Sale) {
@@ -454,11 +557,7 @@ function openReceiptShare(sale: Sale) {
 function handleSearchInputEnter() {
   const query = search.value.trim()
   if (!query) return
-  const lowered = query.toLowerCase()
-  const exactMatch = products.value.find(product =>
-    (product.barcode && product.barcode.toLowerCase() === lowered)
-    || product.sku.toLowerCase() === lowered,
-  )
+  const exactMatch = findProductByScannedCode(products.value, query)
   if (exactMatch) {
     playScannerBeep()
     addToCart(exactMatch)
@@ -542,45 +641,40 @@ function removeFromCart(productId: number) {
 function clearCart() {
   cart.value = []
   discountAmount.value = ''
+  paymentMethod.value = 'cash'
   amountTendered.value = ''
   error.value = ''
+  discountSupervisorUnlocked.value = false
+  approvedDiscountPin.value = ''
+  discountPinEntry.value = ''
+  showDiscountPinDialog.value = false
 }
 
 function printCompletedReceipt(sale: Sale) {
   const settings = shopSettings.value
   const storeTitle = settings?.shopName || props.shopName
   const prefs = readOnlinePrefs()
-  const btPrinter = getDefaultBluetoothPrinter()
+  const directPrinter = getDefaultDirectPrinter(isPhone.value || isTablet.value)
 
-  if (btPrinter && (isPhone.value || isTablet.value || btPrinter.connectionType === 'bluetooth')) {
-    const bytes = buildEscPosReceipt(sale, {
+  if (directPrinter) {
+    printSaleToDirectPrinter(sale, directPrinter, {
       shopName: storeTitle,
       currency: props.currency,
       phone: prefs.receiptsSettings?.showPhone !== false ? settings?.phone : undefined,
       address: settings?.address,
-      headerText: prefs.receiptsSettings?.headerText,
-      footerText: prefs.receiptsSettings?.footerText,
+      headerText: prefs.receiptsSettings?.headerText ?? settings?.receiptHeader,
+      footerText: prefs.receiptsSettings?.footerText ?? settings?.receiptFooter,
       showCashier: prefs.receiptsSettings?.showCashier !== false,
-      paperWidth: btPrinter.paperWidth || '58mm',
+      copies: prefs.receiptsSettings?.printCopies || 1,
     })
-    const copies = Math.max(1, Math.min(5, prefs.receiptsSettings?.printCopies || 1))
-
-    const printJobs = async () => {
-      for (let i = 0; i < copies; i++) {
-        await sendToBluetoothPrinter(btPrinter, bytes)
-        if (i < copies - 1) {
-          await new Promise(resolve => setTimeout(resolve, 400))
-        }
-      }
-    }
-
-    printJobs()
       .then(() => {
-        triggerSuccessToast(`Receipt printed to ${btPrinter.name}`)
+        triggerSuccessToast(`Receipt printed to ${directPrinter.name}`)
       })
       .catch(err => {
-        triggerErrorToast(err.message || 'Bluetooth printer error')
-        shareSale.value = sale
+        triggerErrorToast(err instanceof Error ? err.message : 'Thermal printer error')
+        if (isPhone.value || isTablet.value) {
+          shareSale.value = sale
+        }
       })
     return
   } else if (isPhone.value || isTablet.value) {
@@ -653,9 +747,9 @@ function printCompletedReceipt(sale: Sale) {
 async function checkout() {
   if (!cart.value.length) return
   if (!discountValid.value) {
-    error.value = canApplyDiscount.value
-      ? 'Discount must be between 0 and the cart subtotal.'
-      : 'Only shop owners and managers can apply a discount.'
+      error.value = canApplyDiscount.value
+        ? 'Discount must be between 0 and the cart subtotal.'
+        : 'A supervisor PIN is required before a cashier can apply a discount.'
     return
   }
   if (!tenderValid.value) {
@@ -672,6 +766,7 @@ async function checkout() {
         customerName: '',
         paymentMethod: paymentMethod.value,
         discount: discountValue.value,
+        discountSupervisorPin: cashierNeedsDiscountPin.value ? approvedDiscountPin.value : '',
         items: cart.value.map(item => ({
           productId: item.product.id,
           quantity: item.quantity,
@@ -693,26 +788,23 @@ async function checkout() {
     }
     await loadProducts()
   } catch (reason) {
-    error.value = reason instanceof Error ? reason.message : 'Checkout could not be completed.'
+    const message = reason instanceof Error ? reason.message : 'Checkout could not be completed.'
+    if (message.toLowerCase().includes('supervisor pin')) {
+      discountSupervisorUnlocked.value = false
+      approvedDiscountPin.value = ''
+    }
+    error.value = message
   } finally {
     submitting.value = false
   }
 }
 
-let gridResizeObserver: ResizeObserver | null = null
-
 onMounted(() => {
   mobileTouch.value = isTouchDevice() || isPhone.value || isTablet.value
   cameraSupported.value = typeof navigator !== 'undefined' && (!!navigator.mediaDevices?.getUserMedia || isPhone.value || isTablet.value)
-  void autoConnectSavedBluetoothPrinter().catch(() => {})
+  void autoConnectSavedDirectPrinters().catch(() => {})
   loadProducts()
   updatePosGridColumns()
-  if (posGridRef.value && typeof ResizeObserver !== 'undefined') {
-    gridResizeObserver = new ResizeObserver(() => {
-      updatePosGridColumns()
-    })
-    gridResizeObserver.observe(posGridRef.value)
-  }
   window.addEventListener('resize', updatePosGridColumns)
   window.addEventListener('keydown', handleGlobalKeydown)
   window.addEventListener('online-prefs-updated', handlePrefsUpdated)
@@ -720,7 +812,6 @@ onMounted(() => {
 
 onUnmounted(() => {
   closeBarcodeCamera()
-  gridResizeObserver?.disconnect()
   window.removeEventListener('resize', updatePosGridColumns)
   window.removeEventListener('keydown', handleGlobalKeydown)
   window.removeEventListener('online-prefs-updated', handlePrefsUpdated)
@@ -777,7 +868,7 @@ onUnmounted(() => {
               title="Grid View"
               @click="setViewMode('grid')"
             >
-              <LayoutGrid :size="18" />
+              <LayoutGrid :size="15" />
             </button>
             <button
               type="button"
@@ -785,11 +876,11 @@ onUnmounted(() => {
               title="List View"
               @click="setViewMode('list')"
             >
-              <List :size="18" />
+              <List :size="15" />
             </button>
           </div>
           <div class="search-bar">
-            <Search class="search-icon" :size="18" />
+            <Search class="search-icon" :size="14" />
             <input
               ref="searchInputRef"
               v-model="search"
@@ -799,7 +890,7 @@ onUnmounted(() => {
               @keydown.enter.prevent="handleSearchInputEnter"
             />
             <div class="scanner-indicator" title="Hardware & Bluetooth scanner ready • Sunmi, Zebra, Honeywell & Bluetooth scanners supported">
-              <Barcode :size="16" class="scanner-icon" />
+              <Barcode :size="13" class="scanner-icon" />
               <span class="scanner-dot"></span>
             </div>
           </div>
@@ -855,27 +946,19 @@ onUnmounted(() => {
                       out: product.quantity <= 0
                     }"
                   >
-                    <span v-if="product.quantity > product.minStock">In Stock ({{ product.quantity }})</span>
-                    <span v-else-if="product.quantity > 0">Low Stock ({{ product.quantity }})</span>
-                    <span v-else>Out of Stock</span>
+                    <span v-if="product.quantity > product.minStock">In Stock ({{ formatQuantity(product.quantity) }})</span>
+                    <span v-else-if="product.quantity > 0">Low Stock ({{ formatQuantity(product.quantity) }})</span>
+                    <span v-else>Out of Stock ({{ formatQuantity(product.quantity) }})</span>
                   </div>
                   <div class="product-price">{{ formatMoney(product.sellingPrice, currency) }}</div>
                 </div>
-                <div
-                  v-if="shouldShowPosImages"
-                  class="product-image-small"
-                  :class="{ 'has-image': !!product.image }"
-                >
+                <div v-if="shouldShowPosImages && product.image" class="product-image-small has-image">
                   <img
-                    v-if="product.image"
                     :src="product.image"
                     :alt="product.name"
                     class="real-product-img"
                     loading="lazy"
                   />
-                  <div v-else class="image-fallback">
-                    <ImageIcon :size="34" class="fallback-icon" :stroke-width="1.6" />
-                  </div>
                 </div>
               </div>
             </div>
@@ -905,7 +988,11 @@ onUnmounted(() => {
           >
             <template v-if="filteredProducts[virtualRow.index]">
               <span class="font-medium text-slate-200" :title="filteredProducts[virtualRow.index].name">{{ filteredProducts[virtualRow.index].name }}</span>
-              <span :title="filteredProducts[virtualRow.index].category || 'Uncategorized'">{{ filteredProducts[virtualRow.index].category || 'Uncategorized' }}</span>
+              <span>
+                <span class="table-category-name" :title="filteredProducts[virtualRow.index].category || 'Uncategorized'">
+                  {{ filteredProducts[virtualRow.index].category || 'Uncategorized' }}
+                </span>
+              </span>
               <span>{{ formatMoney(filteredProducts[virtualRow.index].sellingPrice, currency) }}</span>
               <span>
                 <span class="stock-badge" :class="getStockStatusClass(filteredProducts[virtualRow.index])">
@@ -961,7 +1048,7 @@ onUnmounted(() => {
       >
         <div class="cart-title-group">
           <div class="cart-title-badge">
-            <ShoppingCart :size="17" />
+            <ShoppingCart :size="15" />
           </div>
           <h2 class="panel-title">Cart</h2>
           <span v-if="cartUnits > 0" class="cart-count-pill">{{ formatQuantity(cartUnits) }} {{ cartUnits === 1 ? 'item' : 'items' }}</span>
@@ -1072,7 +1159,16 @@ onUnmounted(() => {
       <div class="order-summary">
         <div class="summary-row discount-row">
           <span class="summary-label">Discount</span>
-          <div v-if="canApplyDiscount" class="discount-input-wrapper">
+          <button
+            v-if="cashierNeedsDiscountPin && !discountSupervisorUnlocked"
+            type="button"
+            class="discount-locked-note locked-discount-btn"
+            @click="showDiscountPinDialog = true"
+          >
+            <span>Unlock</span>
+            <Lock :size="14" />
+          </button>
+          <div v-else-if="canApplyDiscount" class="discount-input-wrapper">
             <span class="currency-prefix">{{ currency }}</span>
             <input
               v-model.number="discountAmount"
@@ -1084,7 +1180,7 @@ onUnmounted(() => {
               class="discount-input"
             />
           </div>
-          <span v-else class="discount-locked-note" title="Discounts can only be applied by Owners and Managers online">
+          <span v-else class="discount-locked-note" title="Discounts can only be applied by Owners and Managers">
             <Lock :size="13" /> Owner / Manager only
           </span>
         </div>
@@ -1103,24 +1199,31 @@ onUnmounted(() => {
         </div>
 
         <!-- Change Calculator Section -->
-        <div v-if="cart.length > 0 && paymentMethod === 'cash'" class="change-calculator">
+        <div v-if="cart.length > 0" class="change-calculator">
           <div class="tendered-input-row">
-            <label class="tendered-label">Cash Received</label>
-            <div class="discount-input-wrapper tendered-wrapper">
-              <span class="currency-prefix">{{ currency }}</span>
-              <input
-                v-model.number="amountTendered"
-                type="number"
-                placeholder="Enter amount..."
-                min="0"
-                step="any"
-                class="discount-input tendered-input"
-              />
-            </div>
+            <label class="tendered-label" for="payment-method-select">Payment Received</label>
+            <select id="payment-method-select" v-model="paymentMethod" class="payment-method-select">
+              <option value="cash">Cash</option>
+              <option value="mobile_money">Mobile Money</option>
+              <option value="card">Card</option>
+            </select>
+          </div>
+          <div class="discount-input-wrapper tendered-wrapper">
+            <span class="currency-prefix">{{ currency }}</span>
+            <input
+              id="payment-amount-received"
+              v-model.number="amountTendered"
+              type="number"
+              placeholder="Enter amount..."
+              min="0"
+              step="any"
+              class="discount-input tendered-input"
+              aria-label="Payment amount received"
+            />
           </div>
 
           <div
-            v-if="Number(amountTendered) > 0"
+            v-if="paymentMethod === 'cash' && Number(amountTendered) > 0"
             class="change-display-row"
             :class="changeDue >= 0 ? 'change-valid' : 'change-insufficient'"
           >
@@ -1146,6 +1249,31 @@ onUnmounted(() => {
 
 
     <Teleport to="body">
+      <div v-if="showDiscountPinDialog" class="discount-pin-backdrop" @click.self="showDiscountPinDialog = false; discountPinEntry = ''">
+        <section class="discount-pin-dialog" role="dialog" aria-modal="true" aria-labelledby="discount-pin-title">
+          <header class="discount-pin-heading">
+            <div>
+              <h2 id="discount-pin-title">Supervisor PIN Required</h2>
+              <p>Enter the 4 digit PIN to unlock this cart’s discount.</p>
+            </div>
+            <button type="button" class="discount-pin-close" aria-label="Close PIN dialog" @click="showDiscountPinDialog = false; discountPinEntry = ''">
+              <X :size="18" />
+            </button>
+          </header>
+          <div class="discount-pin-dots" aria-label="PIN entry">
+            <span v-for="index in 4" :key="index" :class="{ filled: index <= discountPinEntry.length }"></span>
+          </div>
+          <div class="discount-pin-pad">
+            <button v-for="digit in [1, 2, 3, 4, 5, 6, 7, 8, 9]" :key="digit" type="button" @click="appendDiscountPinDigit(digit)">{{ digit }}</button>
+            <button type="button" class="pin-pad-action" @click="clearDiscountPinEntry">C</button>
+            <button type="button" @click="appendDiscountPinDigit(0)">0</button>
+            <button type="button" class="pin-pad-action" aria-label="Delete last PIN digit" @click="deleteDiscountPinDigit"><Delete :size="18" /></button>
+          </div>
+          <button type="button" class="discount-pin-verify" :disabled="discountPinEntry.length !== 4 || verifyingDiscountPin" @click="verifyDiscountPin">
+            {{ verifyingDiscountPin ? 'Verifying…' : 'Verify PIN' }}
+          </button>
+        </section>
+      </div>
       <div v-if="cameraOpen" class="barcode-camera-backdrop" @click.self="closeBarcodeCamera">
         <section
           class="barcode-camera-dialog"
@@ -1155,21 +1283,67 @@ onUnmounted(() => {
         >
           <header class="barcode-camera-heading">
             <div>
-              <h2 id="barcode-camera-title">Scan product barcode</h2>
-              <p>Hold barcode inside frame · Auto-adds to cart</p>
+              <h2 id="barcode-camera-title">Scan barcode or QR code</h2>
+              <p>Supports all 1D barcodes &amp; QR codes · Tap preview to focus</p>
             </div>
             <button type="button" class="barcode-camera-close" aria-label="Close barcode scanner" @click="closeBarcodeCamera">
               <X :size="19" />
             </button>
           </header>
-          <div class="barcode-camera-viewfinder-wrap">
+          <div class="barcode-camera-viewfinder-wrap" @click="handleCameraTapToFocus">
             <video ref="cameraVideo" class="barcode-camera-preview" autoplay muted playsinline></video>
+            <div class="barcode-camera-overlay-controls" @click.stop>
+              <button
+                v-if="cameraCaps.torchSupported"
+                type="button"
+                class="camera-overlay-pill"
+                :class="{ active: cameraCaps.torchOn }"
+                :aria-pressed="cameraCaps.torchOn"
+                aria-label="Toggle camera flash"
+                @click="toggleCameraTorch"
+              >
+                <Zap :size="15" />
+                <span>{{ cameraCaps.torchOn ? 'Flash On' : 'Flash' }}</span>
+              </button>
+              <button
+                v-if="cameraCaps.canSwitchCamera"
+                type="button"
+                class="camera-overlay-pill"
+                aria-label="Switch rear camera lens"
+                @click="cycleRearCamera"
+              >
+                <RefreshCw :size="14" />
+                <span>Lens</span>
+              </button>
+            </div>
             <div class="barcode-scan-reticle">
               <div class="reticle-corner tl"></div>
               <div class="reticle-corner tr"></div>
               <div class="reticle-corner bl"></div>
               <div class="reticle-corner br"></div>
               <div class="reticle-laser-line"></div>
+            </div>
+            <div
+              v-if="cameraFocusRing"
+              :key="cameraFocusRing.id"
+              class="camera-tap-focus-ring"
+              :style="{ left: `${cameraFocusRing.x}px`, top: `${cameraFocusRing.y}px` }"
+            ></div>
+            <div
+              v-if="cameraCaps.zoomSupported && cameraCaps.zoomPresets.length > 1"
+              class="camera-zoom-pills"
+              @click.stop
+            >
+              <button
+                v-for="preset in cameraCaps.zoomPresets"
+                :key="preset"
+                type="button"
+                class="camera-zoom-pill"
+                :class="{ active: Math.abs(cameraCaps.zoomCurrent - preset) < 0.22 }"
+                @click="selectCameraZoom(preset)"
+              >
+                {{ preset }}x
+              </button>
             </div>
             <div v-if="cameraLastScannedItem" class="barcode-scan-feedback">
               {{ cameraLastScannedItem }}
@@ -1203,7 +1377,7 @@ onUnmounted(() => {
 <style scoped>
 .pos-container {
   display: flex;
-  gap: 0.75rem;
+  gap: 4px;
   height: 100%;
   min-height: 0;
   flex: 1;
@@ -1289,46 +1463,61 @@ onUnmounted(() => {
 }
 
 .panel-header {
-  padding: 1rem 1.25rem;
+  height: 44px;
+  min-height: 44px;
+  padding: 0 14px;
+  box-sizing: border-box;
   border-bottom: 1px solid var(--border-subtle);
   display: flex;
   justify-content: space-between;
   align-items: center;
-  gap: 1rem;
+  flex-wrap: nowrap;
+  gap: 8px;
   flex-shrink: 0;
 }
 
 .panel-title {
   margin: 0;
-  font-size: 1.15rem;
+  font-size: 15px;
   font-weight: 600;
+  line-height: 1;
+  white-space: nowrap;
+  flex-shrink: 0;
   color: var(--text-primary);
 }
 
 .header-controls {
   display: flex;
   align-items: center;
-  gap: 0.75rem;
+  flex-wrap: nowrap;
+  gap: 6px;
   min-width: 0;
 }
 
 .view-switcher {
   display: flex;
+  align-items: center;
   background-color: var(--bg-surface);
-  border-radius: 0.5rem;
-  padding: 0.2rem;
+  border-radius: 6px;
+  padding: 2px;
+  gap: 2px;
+  height: 28px;
+  box-sizing: border-box;
   border: 1px solid var(--border-color);
+  flex-shrink: 0;
 }
 
 .view-switcher button {
   background: transparent;
   border: none;
   color: var(--text-muted);
-  padding: 0.35rem 0.5rem;
-  border-radius: 0.375rem;
+  padding: 0 6px;
+  height: 22px;
+  border-radius: 4px;
   cursor: pointer;
   display: flex;
   align-items: center;
+  justify-content: center;
 }
 
 .view-switcher button.active {
@@ -1340,11 +1529,15 @@ onUnmounted(() => {
   position: relative;
   display: flex;
   align-items: center;
+  flex: 0 1 185px;
+  width: 185px;
+  min-width: 120px;
+  max-width: 185px;
 }
 
 .search-icon {
   position: absolute;
-  left: 0.75rem;
+  left: 8px;
   top: 50%;
   transform: translateY(-50%);
   color: var(--text-muted);
@@ -1354,11 +1547,13 @@ onUnmounted(() => {
 .search-bar input {
   background-color: var(--bg-surface);
   border: 1px solid var(--border-color);
-  border-radius: 0.5rem;
-  padding: 0.45rem 3rem 0.45rem 2.25rem;
+  border-radius: 6px;
+  height: 28px;
+  box-sizing: border-box;
+  padding: 0 28px 0 26px;
   color: var(--text-primary);
-  width: 240px;
-  font-size: 0.825rem;
+  width: 100%;
+  font-size: 12px;
 }
 
 .search-bar input:focus {
@@ -1368,12 +1563,12 @@ onUnmounted(() => {
 
 .scanner-indicator {
   position: absolute;
-  right: 0.75rem;
+  right: 7px;
   top: 50%;
   transform: translateY(-50%);
   display: flex;
   align-items: center;
-  gap: 4px;
+  gap: 3px;
   color: var(--text-muted);
   pointer-events: none;
 }
@@ -1519,7 +1714,7 @@ onUnmounted(() => {
 
 .barcode-scan-feedback {
   position: absolute;
-  bottom: 12px;
+  bottom: 46px;
   left: 50%;
   transform: translateX(-50%);
   padding: 6px 14px;
@@ -1531,6 +1726,91 @@ onUnmounted(() => {
   font-weight: 600;
   white-space: nowrap;
   box-shadow: 0 4px 12px rgba(0, 0, 0, 0.4);
+  pointer-events: none;
+}
+
+.barcode-camera-overlay-controls {
+  position: absolute;
+  top: 10px;
+  right: 10px;
+  z-index: 3;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.camera-overlay-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 6px 11px;
+  border-radius: 999px;
+  border: 1px solid rgba(148, 163, 184, 0.35);
+  background: rgba(2, 6, 23, 0.72);
+  backdrop-filter: blur(8px);
+  color: #f1f5f9;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.camera-overlay-pill.active {
+  background: rgba(250, 204, 21, 0.22);
+  border-color: #facc15;
+  color: #fde047;
+}
+
+.camera-zoom-pills {
+  position: absolute;
+  bottom: 10px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 3;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px;
+  border-radius: 999px;
+  background: rgba(2, 6, 23, 0.72);
+  backdrop-filter: blur(8px);
+  border: 1px solid rgba(148, 163, 184, 0.28);
+}
+
+.camera-zoom-pill {
+  min-width: 38px;
+  height: 26px;
+  padding: 0 8px;
+  border-radius: 999px;
+  border: 0;
+  background: transparent;
+  color: #cbd5e1;
+  font-size: 11.5px;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.camera-zoom-pill.active {
+  background: #38bdf8;
+  color: #020617;
+}
+
+.camera-tap-focus-ring {
+  position: absolute;
+  width: 54px;
+  height: 54px;
+  margin-left: -27px;
+  margin-top: -27px;
+  border: 2px solid #38bdf8;
+  border-radius: 50%;
+  box-shadow: 0 0 12px rgba(56, 189, 248, 0.55);
+  pointer-events: none;
+  animation: cameraTapFocusPulse 0.7s ease-out forwards;
+}
+
+@keyframes cameraTapFocusPulse {
+  0% { transform: scale(1.35); opacity: 1; }
+  60% { transform: scale(0.92); opacity: 0.95; }
+  100% { transform: scale(1); opacity: 0; }
 }
 
 .barcode-camera-toolbar {
@@ -1662,14 +1942,14 @@ onUnmounted(() => {
   position: absolute;
   z-index: 1;
   inset: 0;
-  background: linear-gradient(180deg, rgba(8, 14, 24, 0.72) 0%, rgba(8, 14, 24, 0.42) 50%, rgba(8, 14, 24, 0.85) 100%);
+  background: linear-gradient(180deg, rgba(8, 14, 24, 0.28) 0%, rgba(8, 14, 24, 0.08) 50%, rgba(8, 14, 24, 0.42) 100%);
   content: '';
   pointer-events: none;
   transition: background 0.25s ease;
 }
 
 .product-card.has-product-image:hover::before {
-  background: linear-gradient(180deg, rgba(8, 14, 24, 0.62) 0%, rgba(8, 14, 24, 0.32) 50%, rgba(8, 14, 24, 0.78) 100%);
+  background: linear-gradient(180deg, rgba(8, 14, 24, 0.22) 0%, rgba(8, 14, 24, 0.04) 50%, rgba(8, 14, 24, 0.34) 100%);
 }
 
 .product-card.has-product-image > .product-name,
@@ -1699,6 +1979,7 @@ onUnmounted(() => {
   width: 100%;
   height: 100%;
   object-fit: cover;
+  filter: brightness(1.34) saturate(1.18) contrast(1.04);
   transition: transform 0.3s cubic-bezier(0.16, 1, 0.3, 1);
 }
 
@@ -1739,13 +2020,13 @@ onUnmounted(() => {
   padding: 1px 0;
   border: 0;
   background: transparent;
-  color: #ffffff;
+  color: var(--card-status-accent, #ffffff);
   font-size: 11px;
   text-shadow: 0 1px 3px rgba(0, 0, 0, 0.95), 0 0 7px rgba(0, 0, 0, 0.8);
 }
 
 .product-card.has-product-image .product-price {
-  color: #ffb14a !important;
+  color: var(--card-status-accent, #ffb14a) !important;
   font-size: 14px;
   font-weight: 800;
   text-shadow: 0 1px 3px rgba(0, 0, 0, 0.98), 0 0 8px rgba(0, 0, 0, 0.85);
@@ -1757,11 +2038,58 @@ onUnmounted(() => {
 }
 
 .product-card.has-product-image.out-of-stock .real-product-img {
-  filter: grayscale(100%) brightness(0.65);
+  filter: grayscale(100%) brightness(0.82);
 }
 
 [data-theme='light'] .product-card.has-product-image::before {
-  background: linear-gradient(180deg, rgba(15, 23, 42, 0.7) 0%, rgba(15, 23, 42, 0.4) 50%, rgba(15, 23, 42, 0.8) 100%);
+  background: linear-gradient(180deg, rgba(248, 250, 252, 0.58) 0%, rgba(248, 250, 252, 0.1) 46%, rgba(248, 250, 252, 0.76) 100%);
+}
+
+[data-theme='light'] .product-card.has-product-image:hover::before {
+  background: linear-gradient(180deg, rgba(248, 250, 252, 0.68) 0%, rgba(248, 250, 252, 0.18) 46%, rgba(248, 250, 252, 0.84) 100%);
+}
+
+[data-theme='light'] .product-card.has-product-image .real-product-img {
+  filter: brightness(1.1) saturate(1.08);
+}
+
+[data-theme='light'] .product-card.has-product-image.out-of-stock .real-product-img {
+  filter: grayscale(100%) brightness(0.94);
+}
+
+[data-theme='light'] .product-card.in-stock { --card-status-accent: #047857; }
+[data-theme='light'] .product-card.low-stock { --card-status-accent: #b45309; }
+[data-theme='light'] .product-card.out-of-stock { --card-status-accent: #b91c1c; }
+
+[data-theme='light'] .product-card.has-product-image .product-name {
+  width: fit-content;
+  max-width: 100%;
+  padding: 2px 5px;
+  border-radius: 4px;
+  background: rgba(255, 255, 255, 0.86);
+  color: #0f172a !important;
+  text-shadow: none;
+}
+
+[data-theme='light'] .product-card.has-product-image .product-category {
+  width: fit-content;
+  max-width: 100%;
+  padding: 2px 5px;
+  border-radius: 4px;
+  background: rgba(255, 255, 255, 0.88);
+  color: #334155 !important;
+  text-shadow: none;
+}
+
+[data-theme='light'] .product-card.has-product-image .product-stock,
+[data-theme='light'] .product-card.has-product-image .product-price {
+  width: fit-content;
+  max-width: 100%;
+  padding: 2px 5px;
+  border-radius: 4px;
+  background: rgba(255, 255, 255, 0.9);
+  color: var(--card-status-accent) !important;
+  text-shadow: none;
 }
 
 .product-card.no-image .product-image-small {
@@ -1778,16 +2106,16 @@ onUnmounted(() => {
 
 .product-card:hover {
   transform: translateY(-3px) translateZ(0);
-  border-color: var(--accent-color);
-  box-shadow: 0 8px 24px -4px rgba(0, 0, 0, 0.35);
+  border-color: var(--card-status-accent, var(--accent-color));
+  box-shadow: 0 0 0 1px var(--card-status-accent, var(--accent-color)), 0 8px 24px -4px rgba(0, 0, 0, 0.35);
   background: linear-gradient(135deg, var(--bg-surface-hover) 0%, var(--glass-bg, var(--bg-surface)) 100%);
   z-index: 5;
 }
 
 [data-theme='light'] .product-card:hover {
   background: #ffffff;
-  border-color: var(--accent-color);
-  box-shadow: 0 8px 20px -4px rgba(14, 165, 233, 0.18), 0 2px 6px rgba(0, 0, 0, 0.06);
+  border-color: var(--card-status-accent, var(--accent-color));
+  box-shadow: 0 0 0 1px var(--card-status-accent, var(--accent-color)), 0 8px 20px -4px rgba(14, 165, 233, 0.18), 0 2px 6px rgba(0, 0, 0, 0.06);
 }
 
 .product-card.disabled,
@@ -1800,8 +2128,9 @@ onUnmounted(() => {
 .product-card.disabled:hover,
 .product-card.out-of-stock:hover {
   transform: none;
-  border-color: var(--border-subtle);
-  box-shadow: none;
+  filter: none;
+  border-color: var(--card-status-accent, var(--border-subtle));
+  box-shadow: 0 0 0 1px var(--card-status-accent, var(--border-subtle));
 }
 
 .product-card .product-name {
@@ -1905,7 +2234,7 @@ onUnmounted(() => {
 .product-price {
   margin: 0;
   font-weight: 800;
-  color: #f97316;
+  color: var(--card-status-accent, #f97316);
   font-size: 14px;
   line-height: 1.2;
   white-space: nowrap;
@@ -1915,7 +2244,7 @@ onUnmounted(() => {
 }
 
 [data-theme='light'] .product-price {
-  color: #ea580c;
+  color: var(--card-status-accent, #ea580c);
   font-weight: 850;
   text-shadow: 0 0 5px rgba(255, 255, 255, 0.95), 0 0 10px rgba(255, 255, 255, 0.9);
 }
@@ -2007,7 +2336,7 @@ onUnmounted(() => {
 .virtual-list-header,
 .virtual-list-row {
   display: grid;
-  grid-template-columns: minmax(140px, 2.2fr) minmax(110px, 1.3fr) minmax(90px, 1fr) minmax(100px, 1fr) 52px;
+  grid-template-columns: minmax(140px, 2.2fr) minmax(80px, 0.8fr) minmax(90px, 1fr) minmax(100px, 1fr) 52px;
   min-width: 500px;
 }
 
@@ -2053,6 +2382,15 @@ onUnmounted(() => {
   left: 0;
   right: 0;
   top: 0;
+}
+
+.table-category-name {
+  display: block;
+  width: 100%;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   cursor: pointer;
 }
 
@@ -2131,51 +2469,68 @@ onUnmounted(() => {
 }
 
 .add-btn-list {
-  background-color: var(--bg-hover);
-  color: var(--text-primary);
-  border: 1px solid var(--border-color);
-  border-radius: 0.375rem;
-  padding: 0.25rem;
-  cursor: pointer;
   display: inline-flex;
   align-items: center;
   justify-content: center;
+  margin: 0 auto;
+  background-color: color-mix(in srgb, var(--accent-color) 12%, transparent);
+  border: 1px solid color-mix(in srgb, var(--accent-color) 30%, transparent);
+  color: var(--accent-color);
+  width: 24px;
+  height: 24px;
+  min-width: 24px;
+  border-radius: 5px;
+  cursor: pointer;
+  transition: all 0.2s ease;
 }
 
 .add-btn-list:hover:not(:disabled) {
   background-color: var(--accent-color);
-  border-color: var(--accent-color);
   color: #ffffff;
+  border-color: var(--accent-color);
+  transform: scale(1.08);
+  box-shadow: 0 0 10px var(--glow-primary, color-mix(in srgb, var(--accent-color) 40%, transparent));
 }
 
 .add-btn-list:disabled {
-  opacity: 0.4;
+  opacity: 0.35;
   cursor: not-allowed;
+  background-color: transparent;
+  border-color: transparent;
+  color: var(--text-muted);
 }
 
 /* Cart Panel */
+.mobile-sheet-drag-area,
 .mobile-sheet-drag-handle {
   display: none;
+}
+
+.cart-panel.mobile-cart-open .mobile-sheet-drag-area {
+  display: flex;
 }
 
 .cart-panel-header {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  padding: 0.85rem 1.15rem;
-  border-bottom: 1px solid var(--border-subtle, rgba(255, 255, 255, 0.08));
+  height: 44px;
+  min-height: 44px;
+  padding: 0 14px;
+  box-sizing: border-box;
+  border-bottom: 1px solid var(--border-subtle);
 }
 
 .cart-title-group {
   display: flex;
   align-items: center;
-  gap: 0.6rem;
+  gap: 0.45rem;
 }
 
 .cart-title-badge {
-  width: 32px;
-  height: 32px;
-  border-radius: 9px;
+  width: 24px;
+  height: 24px;
+  border-radius: 6px;
   background: transparent;
   color: #38bdf8;
   display: grid;
@@ -2481,10 +2836,12 @@ onUnmounted(() => {
 }
 
 .summary-total-banner {
-  background: linear-gradient(135deg, rgba(30, 41, 59, 0.95) 0%, rgba(15, 23, 42, 0.95) 100%);
+  min-height: 40px;
+  background: transparent;
   border: none;
-  border-radius: 12px;
-  padding: 0.75rem 1rem;
+  border-radius: 0;
+  padding: 0.5rem;
+  box-sizing: border-box;
   display: flex;
   justify-content: space-between;
   align-items: center;
@@ -2492,7 +2849,7 @@ onUnmounted(() => {
 }
 
 [data-theme='light'] .summary-total-banner {
-  background: linear-gradient(135deg, color-mix(in srgb, var(--accent-color) 8%, #ffffff) 0%, #f8fafc 100%);
+  background: transparent;
   border: none;
   box-shadow: none;
 }
@@ -2568,6 +2925,12 @@ onUnmounted(() => {
   border-color: #e2e8f0;
 }
 
+[data-theme='light'] .payment-method-select {
+  background: #ffffff;
+  border-color: #cbd5e1;
+  color: #0f172a;
+}
+
 [data-theme='light'] .tendered-wrapper {
   background-color: rgba(15, 23, 42, 0.05);
   border: none !important;
@@ -2635,7 +2998,7 @@ onUnmounted(() => {
 }
 
 .total-label {
-  font-size: 0.72rem;
+  font-size: 0.62rem;
   text-transform: uppercase;
   letter-spacing: 0.06em;
   color: #94a3b8;
@@ -2653,7 +3016,7 @@ onUnmounted(() => {
 }
 
 .total-amount {
-  font-size: 1.35rem;
+  font-size: 1.15rem;
   font-weight: 800;
   color: #34d399;
   letter-spacing: -0.01em;
@@ -2728,15 +3091,34 @@ onUnmounted(() => {
   display: flex;
   justify-content: space-between;
   align-items: center;
+  gap: 0.5rem;
   font-size: 0.85rem;
   color: var(--text-secondary);
   font-weight: 500;
 }
 
+.payment-method-select {
+  width: 132px;
+  min-width: 0;
+  height: 32px;
+  padding: 0 9px;
+  border: 1px solid var(--border-color);
+  border-radius: 7px;
+  background: var(--bg-base);
+  color: var(--text-primary);
+  font-size: 0.78rem;
+  font-weight: 600;
+  outline: none;
+}
+
+.payment-method-select:focus {
+  border-color: var(--accent-color);
+}
+
 .tendered-wrapper {
-  width: 148px;
-  min-width: 140px;
-  height: 28px;
+  width: 100%;
+  min-width: 0;
+  height: 34px;
   background-color: rgba(255, 255, 255, 0.06);
 }
 
@@ -2856,6 +3238,132 @@ onUnmounted(() => {
 .locked-discount-btn:hover {
   background-color: var(--bg-hover);
   border-color: var(--accent-color);
+}
+
+.discount-pin-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 10000;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+  background: transparent;
+  backdrop-filter: none;
+}
+
+.discount-pin-dialog {
+  width: min(100%, 330px);
+  padding: 20px;
+  border: 1px solid var(--border-color);
+  border-radius: 16px;
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  box-shadow: 0 24px 60px rgba(2, 6, 23, 0.35);
+}
+
+.discount-pin-heading {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.discount-pin-heading h2 {
+  margin: 0;
+  color: var(--text-primary);
+  font-size: 1rem;
+  font-weight: 750;
+}
+
+.discount-pin-heading p {
+  margin: 5px 0 0;
+  color: var(--text-muted);
+  font-size: 0.78rem;
+  line-height: 1.45;
+}
+
+.discount-pin-close {
+  display: grid;
+  flex: 0 0 auto;
+  width: 32px;
+  height: 32px;
+  place-items: center;
+  border: 1px solid var(--border-color);
+  border-radius: 8px;
+  background: var(--bg-base);
+  color: var(--text-muted);
+  cursor: pointer;
+}
+
+.discount-pin-close:hover {
+  color: var(--text-primary);
+  border-color: var(--accent-color);
+}
+
+.discount-pin-dots {
+  display: flex;
+  justify-content: center;
+  gap: 13px;
+  margin: 20px 0 16px;
+}
+
+.discount-pin-dots span {
+  width: 13px;
+  height: 13px;
+  border: 1px solid var(--border-color);
+  border-radius: 50%;
+  background: transparent;
+}
+
+.discount-pin-dots span.filled {
+  border-color: var(--accent-color);
+  background: var(--accent-color);
+  box-shadow: 0 0 12px color-mix(in srgb, var(--accent-color) 38%, transparent);
+}
+
+.discount-pin-pad {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 8px;
+}
+
+.discount-pin-pad button {
+  min-height: 44px;
+  border: 1px solid var(--border-color);
+  border-radius: 10px;
+  background: var(--bg-base);
+  color: var(--text-primary);
+  font-size: 1rem;
+  font-weight: 700;
+  cursor: pointer;
+  transition: background-color 0.12s ease, border-color 0.12s ease;
+}
+
+.discount-pin-pad button:hover {
+  border-color: var(--accent-color);
+  background: var(--bg-hover);
+}
+
+.discount-pin-pad button.pin-pad-action {
+  color: var(--text-muted);
+}
+
+.discount-pin-verify {
+  width: 100%;
+  min-height: 42px;
+  margin-top: 12px;
+  border: 0;
+  border-radius: 10px;
+  background: var(--accent-color);
+  color: #fff;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.discount-pin-verify:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
 }
 
 .pin-modal-overlay {
@@ -3122,13 +3630,13 @@ onUnmounted(() => {
   }
 
   .tablet-pos .mobile-scan-button {
-    height: 38px;
-    min-height: 38px;
-    padding: 0 12px;
+    height: 30px;
+    min-height: 30px;
+    padding: 0 10px;
     font-size: 12px;
-    border-radius: 8px;
+    border-radius: 6px;
     flex-shrink: 0;
-    gap: 6px;
+    gap: 5px;
     display: inline-flex;
     align-items: center;
     border: none !important;
@@ -3144,8 +3652,9 @@ onUnmounted(() => {
   }
 
   .tablet-pos .panel-header {
-    min-height: 56px;
-    padding: 8px 10px;
+    height: 44px;
+    min-height: 44px;
+    padding: 0 12px;
     gap: 8px;
   }
 
@@ -3154,9 +3663,10 @@ onUnmounted(() => {
   }
 
   .tablet-pos .header-controls {
-    flex: 1;
+    flex: 0 1 auto;
+    justify-content: flex-end;
     min-width: 0;
-    gap: 8px;
+    gap: 6px;
   }
 
   .tablet-pos .view-switcher {
@@ -3220,8 +3730,10 @@ onUnmounted(() => {
   }
 
   .tablet-pos .search-bar {
-    flex: 1;
-    min-width: 0;
+    flex: 0 1 185px;
+    width: 185px;
+    max-width: 185px;
+    min-width: 120px;
   }
 
   .tablet-pos .search-bar input {
@@ -3288,7 +3800,7 @@ onUnmounted(() => {
     position: absolute;
     z-index: 1;
     inset: 0;
-    background: linear-gradient(180deg, rgba(8, 14, 24, 0.72) 0%, rgba(8, 14, 24, 0.42) 50%, rgba(8, 14, 24, 0.82) 100%);
+    background: linear-gradient(180deg, rgba(8, 14, 24, 0.28) 0%, rgba(8, 14, 24, 0.08) 50%, rgba(8, 14, 24, 0.42) 100%);
     content: '';
     pointer-events: none;
   }
@@ -3339,7 +3851,7 @@ onUnmounted(() => {
   }
 
   .tablet-pos .product-card.has-product-image .product-price {
-    color: #ffb14a !important;
+    color: var(--card-status-accent, #ffb14a) !important;
     font-size: 13px;
     font-weight: 700;
     line-height: 1.15;
@@ -3364,7 +3876,7 @@ onUnmounted(() => {
   }
 
   .tablet-pos .product-card.has-product-image.out-of-stock .real-product-img {
-    filter: grayscale(100%) brightness(0.72);
+    filter: grayscale(100%) brightness(0.82);
   }
 
   [data-theme='light'] .tablet-pos .product-card.has-product-image::before {
@@ -3417,9 +3929,10 @@ onUnmounted(() => {
   }
 
   .panel-header {
-    min-height: 60px;
-    padding: 10px 12px;
-    gap: 8px;
+    height: 44px;
+    min-height: 44px;
+    padding: 0 10px;
+    gap: 6px;
     border-bottom: none !important;
   }
 
@@ -3437,17 +3950,17 @@ onUnmounted(() => {
   }
 
   .search-bar {
-    flex: 1;
-    min-width: 110px;
-    max-width: 220px;
-    height: 38px;
+    flex: 0 1 165px;
+    min-width: 105px;
+    max-width: 165px;
+    height: 30px;
   }
 
   .search-bar input {
     width: 100%;
-    height: 38px !important;
-    min-height: 38px !important;
-    padding: 0.4rem 2.25rem 0.4rem 2.25rem;
+    height: 30px !important;
+    min-height: 30px !important;
+    padding: 0 26px 0 24px;
     font-size: 12px;
     border: none !important;
     outline: none !important;
@@ -3455,11 +3968,11 @@ onUnmounted(() => {
   }
 
   .mobile-scan-button {
-    height: 38px;
-    min-height: 38px;
-    padding: 0 10px;
+    height: 30px;
+    min-height: 30px;
+    padding: 0 9px;
     font-size: 12px;
-    border-radius: 8px;
+    border-radius: 6px;
     flex-shrink: 0;
     gap: 5px;
     border: none !important;
@@ -3555,7 +4068,7 @@ onUnmounted(() => {
     position: absolute;
     z-index: 1;
     inset: 0;
-    background: linear-gradient(180deg, rgba(8, 14, 24, 0.72) 0%, rgba(8, 14, 24, 0.42) 50%, rgba(8, 14, 24, 0.82) 100%);
+    background: linear-gradient(180deg, rgba(8, 14, 24, 0.28) 0%, rgba(8, 14, 24, 0.08) 50%, rgba(8, 14, 24, 0.42) 100%);
     content: '';
     pointer-events: none;
   }
@@ -3588,7 +4101,11 @@ onUnmounted(() => {
   }
 
   [data-theme='light'] .product-card.has-product-image::before {
-    background: linear-gradient(180deg, rgba(15, 23, 42, 0.65) 0%, rgba(15, 23, 42, 0.38) 50%, rgba(15, 23, 42, 0.78) 100%);
+    background: linear-gradient(180deg, rgba(255, 255, 255, 0.08) 0%, transparent 48%, rgba(15, 23, 42, 0.12) 100%);
+  }
+
+  [data-theme='light'] .product-card.has-product-image .real-product-img {
+    filter: brightness(1.12) saturate(1.14) contrast(1.03);
   }
 
   [data-theme='light'] .product-card.has-product-image .product-image-small.has-image {
@@ -3599,13 +4116,13 @@ onUnmounted(() => {
   [data-theme='light'] .product-card.has-product-image .product-category,
   [data-theme='light'] .product-card.has-product-image .product-price {
     max-width: 100%;
-    padding: 0;
+    padding: 2px 5px;
     border: 0;
-    border-radius: 0;
-    background: transparent;
-    color: #ffffff !important;
-    text-shadow: 0 1px 2px rgba(0, 0, 0, 0.98), 0 0 7px rgba(0, 0, 0, 0.85);
-    box-shadow: none;
+    border-radius: 4px;
+    background: rgba(255, 255, 255, 0.92);
+    color: #0f172a !important;
+    text-shadow: none;
+    box-shadow: 0 1px 4px rgba(15, 23, 42, 0.16);
   }
 
   [data-theme='light'] .product-card.has-product-image .product-name {
@@ -3616,6 +4133,8 @@ onUnmounted(() => {
   [data-theme='light'] .product-card.has-product-image .product-category {
     font-size: 9.5px;
     font-weight: 700;
+    background: rgba(255, 255, 255, 0.88);
+    color: #334155 !important;
   }
 
   [data-theme='light'] .product-card.has-product-image .product-stock {
@@ -3644,7 +4163,7 @@ onUnmounted(() => {
   }
 
   [data-theme='light'] .product-card.has-product-image .product-price {
-    color: #ffd08a !important;
+    color: var(--card-status-accent, #b45309) !important;
     font-weight: 850;
   }
 
@@ -3666,6 +4185,12 @@ onUnmounted(() => {
 
   .product-card:hover {
     transform: none;
+    filter: none;
+    box-shadow: 0 0 0 2px var(--card-status-accent, var(--accent-color)), 0 14px 24px -8px rgba(0, 0, 0, 0.42), 0 5px 10px rgba(0, 0, 0, 0.24) !important;
+  }
+
+  [data-theme='light'] .product-card:hover {
+    box-shadow: 0 0 0 2px var(--card-status-accent, var(--accent-color)), 0 14px 24px -8px rgba(15, 23, 42, 0.28), 0 5px 10px rgba(15, 23, 42, 0.16) !important;
   }
 
   .product-card:active {
@@ -3728,7 +4253,7 @@ onUnmounted(() => {
 
   .product-card.has-product-image .product-price {
     padding: 2px 0;
-    color: #ffb14a !important;
+    color: var(--card-status-accent, #ffb14a) !important;
     font-size: 16px;
     line-height: 1.15;
     text-shadow: 0 1px 3px rgba(0, 0, 0, 0.98), 0 0 8px rgba(0, 0, 0, 0.85);
@@ -3740,7 +4265,7 @@ onUnmounted(() => {
   }
 
   .product-card.has-product-image.out-of-stock .real-product-img {
-    filter: grayscale(100%) brightness(0.72);
+    filter: grayscale(100%) brightness(0.82);
   }
 
   .product-image-small {
@@ -3802,4 +4327,71 @@ onUnmounted(() => {
     }
   }
 }
+/* Keep stock and price badges crisp above brighter dark-mode photos. */
+.product-card.has-product-image .product-stock {
+  width: fit-content;
+  max-width: 100%;
+  padding: 3px 6px;
+  border: 1px solid transparent;
+  border-radius: 999px;
+  font-weight: 750;
+  text-shadow: none;
+  box-shadow: 0 1px 5px rgba(0, 0, 0, 0.2);
+}
+
+.product-card.has-product-image .product-stock.in-stock {
+  color: #6ee7b7;
+  background: rgba(6, 78, 59, 0.88);
+  border-color: rgba(52, 211, 153, 0.58);
+}
+
+.product-card.has-product-image .product-stock.low {
+  color: #fcd34d;
+  background: rgba(120, 53, 15, 0.9);
+  border-color: rgba(251, 191, 36, 0.62);
+}
+
+.product-card.has-product-image .product-stock.out {
+  color: #fca5a5;
+  background: rgba(127, 29, 29, 0.9);
+  border-color: rgba(248, 113, 113, 0.62);
+}
+
+.product-card.has-product-image .product-price {
+  width: fit-content;
+  max-width: 100%;
+  padding: 2px 6px;
+  border: 1px solid rgba(148, 163, 184, 0.34);
+  border-radius: 6px;
+  background: rgba(15, 23, 42, 0.84);
+  color: var(--card-status-accent, #fbbf24) !important;
+  text-shadow: none;
+  box-shadow: 0 1px 5px rgba(0, 0, 0, 0.2);
+}
+
+[data-theme='light'] .product-card.has-product-image .product-stock.in-stock,
+[data-theme='light'] .product-card.has-product-image.in-stock .product-price { color: #059669 !important; }
+[data-theme='light'] .product-card.has-product-image .product-stock.low,
+[data-theme='light'] .product-card.has-product-image.low-stock .product-price { color: #b45309 !important; }
+[data-theme='light'] .product-card.has-product-image .product-stock.out,
+[data-theme='light'] .product-card.has-product-image.out-of-stock .product-price { color: #dc2626 !important; }
+
+[data-theme='light'] .product-card.has-product-image .product-stock.in-stock {
+  color: #ffffff !important;
+  background: #047857 !important;
+  border-color: #047857 !important;
+}
+
+[data-theme='light'] .product-card.has-product-image .product-stock.low {
+  color: #ffffff !important;
+  background: #b45309 !important;
+  border-color: #b45309 !important;
+}
+
+[data-theme='light'] .product-card.has-product-image .product-stock.out {
+  color: #ffffff !important;
+  background: #b91c1c !important;
+  border-color: #b91c1c !important;
+}
+
 </style>

@@ -219,7 +219,7 @@ func validateGuestClaim(input guestClaimRequest) error {
 			!isValidAmount(item.SellingPrice) || item.SellingPrice == 0 ||
 			!isValidAmount(item.CostPrice) || !isValidQuantity(item.Quantity) ||
 			!isValidQuantity(item.MinStock) || len([]rune(item.SKU)) > 80 ||
-			len([]rune(item.Category)) > 80 || len([]rune(item.Barcode)) > 100 ||
+			len([]rune(item.Category)) > 80 || len([]rune(item.Barcode)) > 512 ||
 			len([]rune(item.Unit)) > 40 || len(item.Image) > 500_000 {
 			return errors.New("A guest product has invalid or duplicate fields.")
 		}

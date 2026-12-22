@@ -8,7 +8,7 @@ import (
 	"testing"
 )
 
-func TestPublicWorkspaceIsClearlyLabeledDemo(t *testing.T) {
+func TestPublicWorkspaceHasNoDemoShopSeed(t *testing.T) {
 	server := New(nil, Config{})
 	request := httptest.NewRequest(http.MethodGet, "/api/v1/public/workspace", nil)
 	response := httptest.NewRecorder()
@@ -21,15 +21,15 @@ func TestPublicWorkspaceIsClearlyLabeledDemo(t *testing.T) {
 	if err := json.Unmarshal(response.Body.Bytes(), &workspace); err != nil {
 		t.Fatalf("decode public workspace: %v", err)
 	}
-	if workspace.ShopName != "Demo Shop" || workspace.Currency != "UGX" || !workspace.Demo {
-		t.Fatalf("workspace = %+v, want the seeded demo shop", workspace)
+	if workspace.ShopName != "My Shop" || workspace.Currency != "UGX" || workspace.Demo {
+		t.Fatalf("workspace = %+v, want an empty non-demo workspace", workspace)
 	}
 	if strings.Contains(response.Body.String(), "email") || strings.Contains(response.Body.String(), "shopId") {
 		t.Fatalf("public workspace leaked account or tenant identifiers: %s", response.Body.String())
 	}
 }
 
-func TestPublicDashboardIsSeededDemoData(t *testing.T) {
+func TestPublicDashboardStartsEmpty(t *testing.T) {
 	server := New(nil, Config{})
 	request := httptest.NewRequest(http.MethodGet, "/api/v1/public/dashboard", nil)
 	response := httptest.NewRecorder()
@@ -38,14 +38,14 @@ func TestPublicDashboardIsSeededDemoData(t *testing.T) {
 	if response.Code != http.StatusOK {
 		t.Fatalf("status = %d, want %d; body: %s", response.Code, http.StatusOK, response.Body.String())
 	}
-	for _, sample := range []string{"Demo Coffee Beans", "Sample Notebook", `"todayRevenue":21000`} {
+	for _, sample := range []string{`"productCount":0`, `"todayRevenue":0`, `"orderCount":0`, `"topProducts":[]`, `"profitByCategory":[]`} {
 		if !strings.Contains(response.Body.String(), sample) {
-			t.Errorf("demo dashboard response omitted %q: %s", sample, response.Body.String())
+			t.Errorf("empty dashboard response omitted %q: %s", sample, response.Body.String())
 		}
 	}
 }
 
-func TestPublicProductsAreStaticDemoDataWithoutPrivateFields(t *testing.T) {
+func TestPublicProductsAreEmptyWithoutPrivateFields(t *testing.T) {
 	server := New(nil, Config{})
 	request := httptest.NewRequest(http.MethodGet, "/api/v1/public/products", nil)
 	response := httptest.NewRecorder()
@@ -59,7 +59,7 @@ func TestPublicProductsAreStaticDemoDataWithoutPrivateFields(t *testing.T) {
 			t.Errorf("public products response contains %q: %s", privateField, response.Body.String())
 		}
 	}
-	if !strings.Contains(response.Body.String(), `"name":"Demo Coffee Beans"`) {
-		t.Fatalf("public products response omitted seeded demo product: %s", response.Body.String())
+	if !strings.Contains(response.Body.String(), `"products":[]`) {
+		t.Fatalf("public products response was not empty: %s", response.Body.String())
 	}
 }

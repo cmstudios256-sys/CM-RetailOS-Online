@@ -269,6 +269,7 @@ export function buildEscPosReceipt(
     footerText?: string
     showCashier?: boolean
     paperWidth?: '58mm' | '80mm'
+    supportsCut?: boolean
   },
 ): Uint8Array {
   // 58mm thermal printers have 384 dots (30-32 columns safe width). 30 columns ensures zero line-wrap on all models.
@@ -386,8 +387,10 @@ export function buildEscPosReceipt(
   // Feed 4 lines
   addBytes(0x1b, 0x64, 0x04)
 
-  // GS V 0 : Partial/Full paper cut
-  addBytes(0x1d, 0x56, 0x00)
+  // GS V 0 : Partial/Full paper cut (when supported)
+  if (options.supportsCut !== false) {
+    addBytes(0x1d, 0x56, 0x00)
+  }
 
   return new Uint8Array(bytes)
 }
@@ -395,7 +398,12 @@ export function buildEscPosReceipt(
 /**
  * Builds test ESC/POS buffer for printer testing
  */
-export function buildEscPosTestPrint(printerName: string, paperWidth: '58mm' | '80mm' = '58mm'): Uint8Array {
+export function buildEscPosTestPrint(
+  printerName: string,
+  paperWidth: '58mm' | '80mm' = '58mm',
+  transportTitle: string = 'BLUETOOTH PRINTER',
+  supportsCut: boolean = true,
+): Uint8Array {
   const is58mm = paperWidth === '58mm'
   const maxChars = is58mm ? 30 : 48
   const divider = '-'.repeat(maxChars)
@@ -414,7 +422,7 @@ export function buildEscPosTestPrint(printerName: string, paperWidth: '58mm' | '
   }
 
   bytes.push(0x1b, 0x45, 0x01, 0x1b, 0x21, 0x10) // Double height + Bold
-  addText('BLUETOOTH PRINTER')
+  addText(toAscii(transportTitle))
   bytes.push(0x1b, 0x21, 0x00, 0x1b, 0x45, 0x00) // Reset
   addText('TEST RECEIPT')
   addText(divider)
@@ -423,9 +431,12 @@ export function buildEscPosTestPrint(printerName: string, paperWidth: '58mm' | '
   addText(`Protocol: ESC/POS`)
   addText(`Status: Online & Ready`)
   addText(divider)
-  addText('CM-RetailOS Bluetooth Driver')
+  addText('CM-RetailOS ESC/POS Driver')
   addText(toAscii(new Date().toLocaleString()))
-  bytes.push(0x1b, 0x64, 0x04, 0x1d, 0x56, 0x00) // Feed & cut
+  bytes.push(0x1b, 0x64, 0x04) // Feed 4 lines
+  if (supportsCut !== false) {
+    bytes.push(0x1d, 0x56, 0x00) // Cut
+  }
 
   return new Uint8Array(bytes)
 }

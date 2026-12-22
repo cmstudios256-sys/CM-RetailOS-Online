@@ -19,12 +19,21 @@ import {
   Lock,
   Plus,
   PlusCircle,
+  RefreshCw,
   Search,
   ShieldCheck,
   SlidersHorizontal,
   Trash2,
   X,
+  Zap,
 } from '@lucide/vue'
+import {
+  SUPPORTED_BARCODE_TYPE_LABELS,
+  inferBarcodeTypeLabel,
+  startBarcodeScanner,
+  type BarcodeScannerCapabilities,
+  type BarcodeScannerSession,
+} from '../utils/barcodeScanner'
 import {
   apiRequest,
   formatMoney,
@@ -117,7 +126,7 @@ const barcodeInputRef = ref<HTMLInputElement | null>(null)
 const isBarcodeScanning = ref(false)
 let scanTimeout: ReturnType<typeof setTimeout> | null = null
 
-const barcodeTypes = ['EAN-13', 'EAN-8', 'UPC-A', 'UPC-E', 'Code-128', 'Code-39', 'ITF-14', 'QR Code', 'Data Matrix']
+const barcodeTypes = [...SUPPORTED_BARCODE_TYPE_LABELS]
 
 const unitOptions = [
   { label: 'pcs', value: 'pcs' },
@@ -159,8 +168,22 @@ const cameraSupported = ref(false)
 const cameraOpen = ref(false)
 const cameraError = ref('')
 const cameraVideo = ref<HTMLVideoElement | null>(null)
-let cameraControls: any = null
+let cameraControls: BarcodeScannerSession | null = null
 let cameraSession = 0
+const cameraCaps = ref<BarcodeScannerCapabilities>({
+  torchSupported: false,
+  torchOn: false,
+  zoomSupported: false,
+  zoomMin: 1,
+  zoomMax: 1,
+  zoomCurrent: 1,
+  zoomPresets: [],
+  canSwitchCamera: false,
+  activeCameraLabel: '',
+  usingNativeDetector: false,
+})
+const cameraFocusRing = ref<{ x: number; y: number; id: number } | null>(null)
+let focusRingTimer: ReturnType<typeof setTimeout> | null = null
 
 function playScannerBeep() {
   try {
@@ -197,26 +220,19 @@ async function openBarcodeCamera() {
   try {
     await nextTick()
     if (!cameraVideo.value) throw new Error('The camera preview could not be opened.')
-    const { BrowserMultiFormatReader } = await import('@zxing/browser')
-    const reader = new BrowserMultiFormatReader()
-    const controls = await reader.decodeFromConstraints(
-      { audio: false, video: { facingMode: { ideal: 'environment' } } },
-      cameraVideo.value,
-      result => {
-        if (!result || session !== cameraSession || !cameraOpen.value) return
-        const code = result.getText().trim()
-        closeBarcodeCamera()
-        if (code) {
-          form.value.barcode = code
-          playScannerBeep()
-          if (/^\d{13}$/.test(code)) barcodeType.value = 'EAN-13'
-          else if (/^\d{12}$/.test(code)) barcodeType.value = 'UPC-A'
-          else if (/^\d{8}$/.test(code)) barcodeType.value = 'EAN-8'
-          else if (/^\d{14}$/.test(code)) barcodeType.value = 'ITF-14'
-          else barcodeType.value = 'Code-128'
-        }
+    const controls = await startBarcodeScanner({
+      video: cameraVideo.value,
+      onCapabilitiesChange: (caps) => {
+        cameraCaps.value = caps
       },
-    )
+      onResult: (code, detectedFormat) => {
+        if (!code || session !== cameraSession || !cameraOpen.value) return
+        closeBarcodeCamera()
+        form.value.barcode = code
+        playScannerBeep()
+        barcodeType.value = inferBarcodeTypeLabel(code, detectedFormat)
+      },
+    })
     if (session !== cameraSession || !cameraOpen.value) controls.stop()
     else cameraControls = controls
   } catch (reason) {
@@ -237,9 +253,48 @@ function closeBarcodeCamera() {
   cameraOpen.value = false
   cameraControls?.stop()
   cameraControls = null
+  cameraFocusRing.value = null
+  if (focusRingTimer) {
+    clearTimeout(focusRingTimer)
+    focusRingTimer = null
+  }
   const stream = cameraVideo.value?.srcObject
   if (stream instanceof MediaStream) stream.getTracks().forEach(track => track.stop())
   if (cameraVideo.value) cameraVideo.value.srcObject = null
+}
+
+function handleCameraTapToFocus(event: MouseEvent) {
+  const target = event.currentTarget as HTMLElement | null
+  if (!target || !cameraControls) return
+  const rect = target.getBoundingClientRect()
+  if (rect.width <= 0 || rect.height <= 0) return
+  const x = event.clientX - rect.left
+  const y = event.clientY - rect.top
+  cameraFocusRing.value = { x, y, id: Date.now() }
+  if (focusRingTimer) clearTimeout(focusRingTimer)
+  focusRingTimer = setTimeout(() => {
+    cameraFocusRing.value = null
+  }, 750)
+  void cameraControls.refocus(x / rect.width, y / rect.height)
+}
+
+async function toggleCameraTorch() {
+  if (!cameraControls) return
+  await cameraControls.setTorch(!cameraCaps.value.torchOn)
+}
+
+async function selectCameraZoom(zoom: number) {
+  if (!cameraControls) return
+  await cameraControls.setZoom(zoom)
+}
+
+async function cycleRearCamera() {
+  if (!cameraControls) return
+  try {
+    await cameraControls.switchCamera()
+  } catch {
+    // ignore camera switch failure
+  }
 }
 
 let lastKeyTime = 0
@@ -274,11 +329,7 @@ function handleGlobalKeydown(event: KeyboardEvent) {
 
       if (showForm.value) {
         form.value.barcode = code
-        if (/^\d{13}$/.test(code)) barcodeType.value = 'EAN-13'
-        else if (/^\d{12}$/.test(code)) barcodeType.value = 'UPC-A'
-        else if (/^\d{8}$/.test(code)) barcodeType.value = 'EAN-8'
-        else if (/^\d{14}$/.test(code)) barcodeType.value = 'ITF-14'
-        else barcodeType.value = 'Code-128'
+        barcodeType.value = inferBarcodeTypeLabel(code)
 
         isBarcodeScanning.value = true
         if (scanTimeout) clearTimeout(scanTimeout)
@@ -453,6 +504,9 @@ const adjustingProduct = ref<Product | null>(null)
 const adjustmentMode = ref<'add' | 'remove' | 'set'>('add')
 const adjustmentQuantity = ref(1)
 const adjustmentReason = ref('Stock count adjustment')
+const showStockProductPicker = ref(false)
+const stockPickerProductId = ref<number | null>(null)
+const stockPickerError = ref('')
 
 const showCategoryModal = ref(false)
 const newCategoryName = ref('')
@@ -497,8 +551,8 @@ const filteredProducts = computed(() => {
 
 const productsGridRef = ref<HTMLElement | null>(null)
 const productsGridColumns = ref(4)
-const productsGridRowHeight = computed(() => isPhone.value ? 270 : (isMobileOrTablet.value ? 264 : 238))
-const productsGridCardHeight = computed(() => isPhone.value ? 256 : (isMobileOrTablet.value ? 248 : 224))
+const productsGridRowHeight = computed(() => isPhone.value ? 230 : (isMobileOrTablet.value ? 236 : 238))
+const productsGridCardHeight = computed(() => isPhone.value ? 218 : (isMobileOrTablet.value ? 224 : 224))
 
 function updateProductsGridColumns() {
   if (isPhone.value) {
@@ -742,6 +796,29 @@ function openAdjustStock(product: Product) {
   adjustmentReason.value = 'Stock count adjustment'
   error.value = ''
   notice.value = ''
+}
+
+function openStockProductPicker() {
+  isDropdownOpen.value = false
+  stockPickerProductId.value = null
+  stockPickerError.value = ''
+  showStockProductPicker.value = true
+}
+
+function closeStockProductPicker() {
+  showStockProductPicker.value = false
+  stockPickerProductId.value = null
+  stockPickerError.value = ''
+}
+
+function continueToStockAdjustment() {
+  const product = products.value.find(item => item.id === stockPickerProductId.value)
+  if (!product) {
+    stockPickerError.value = 'Choose a product to continue.'
+    return
+  }
+  closeStockProductPicker()
+  openAdjustStock(product)
 }
 
 function closeAdjustStock() {
@@ -1151,7 +1228,6 @@ onUnmounted(() => {
               </dl>
               <div v-if="canManage" class="product-grid-actions" :aria-label="`${product.name} actions`">
                 <button type="button" @click="openEditForm(product)"><Edit :size="14" /> <span>Edit</span></button>
-                <button type="button" @click="openAdjustStock(product)"><SlidersHorizontal :size="14" /> <span>Adjust</span></button>
                 <button type="button" class="delete" @click="promptDeleteProduct(product)"><Trash2 :size="14" /> <span>Delete</span></button>
               </div>
             </article>
@@ -1192,8 +1268,16 @@ onUnmounted(() => {
             :style="{ transform: `translateY(${virtualRow.start}px)`, height: `${virtualRow.size}px` }"
           >
             <template v-if="filteredProducts[virtualRow.index]">
-              <span class="font-medium text-slate-200">{{ filteredProducts[virtualRow.index].name }}</span>
-              <span>{{ filteredProducts[virtualRow.index].category || 'General' }}</span>
+              <span class="font-medium text-slate-200">
+                <span class="table-product-name" :title="filteredProducts[virtualRow.index].name">
+                  {{ filteredProducts[virtualRow.index].name }}
+                </span>
+              </span>
+              <span>
+                <span class="table-category-name" :title="filteredProducts[virtualRow.index].category || 'General'">
+                  {{ filteredProducts[virtualRow.index].category || 'General' }}
+                </span>
+              </span>
               <span>{{ formatMoney(filteredProducts[virtualRow.index].costPrice, currency) }}</span>
               <span>{{ formatMoney(filteredProducts[virtualRow.index].sellingPrice, currency) }}</span>
               <span>
@@ -1207,7 +1291,6 @@ onUnmounted(() => {
               </span>
               <span v-if="canManage" class="actions">
                 <button type="button" class="action-btn" title="Edit Product" @click="openEditForm(filteredProducts[virtualRow.index])"><Edit :size="16" /></button>
-                <button type="button" class="action-btn" title="Adjust Stock" @click="openAdjustStock(filteredProducts[virtualRow.index])"><SlidersHorizontal :size="16" /></button>
                 <button type="button" class="action-btn delete" title="Delete Product" @click="promptDeleteProduct(filteredProducts[virtualRow.index])"><Trash2 :size="16" /></button>
               </span>
             </template>
@@ -1406,6 +1489,43 @@ onUnmounted(() => {
       </div>
     </Teleport>
 
+    <Teleport to="body">
+      <div v-if="showStockProductPicker" class="modal-backdrop" @click.self="closeStockProductPicker">
+        <div
+          class="modal-content stock-product-picker-modal"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="stock-product-picker-title"
+        >
+          <div class="modal-header">
+            <div class="modal-title-group">
+              <h3 id="stock-product-picker-title">Adjust Stock</h3>
+              <p class="modal-subtitle">Choose a product to adjust its stock.</p>
+            </div>
+            <button type="button" class="close-btn" aria-label="Close dialog" @click="closeStockProductPicker">
+              <X :size="20" />
+            </button>
+          </div>
+
+          <div class="form-group">
+            <label for="stock-product-picker">Product</label>
+            <select id="stock-product-picker" v-model="stockPickerProductId" class="modal-select">
+              <option :value="null" disabled>Choose a product</option>
+              <option v-for="product in products" :key="product.id" :value="product.id">
+                {{ product.name }} — {{ formatQuantity(product.quantity) }} {{ product.unit }}
+              </option>
+            </select>
+            <div v-if="stockPickerError" class="inline-error" role="alert">{{ stockPickerError }}</div>
+          </div>
+
+          <div class="modal-actions">
+            <button type="button" class="btn-secondary" @click="closeStockProductPicker">Cancel</button>
+            <button type="button" class="btn-primary" @click="continueToStockAdjustment">Continue</button>
+          </div>
+        </div>
+      </div>
+    </Teleport>
+
     <!-- Adjust Stock Modal -->
     <Teleport to="body">
       <div v-if="adjustingProduct" class="modal-backdrop adjust-stock-backdrop">
@@ -1568,21 +1688,67 @@ onUnmounted(() => {
         >
           <header class="barcode-camera-heading">
             <div>
-              <h2 id="barcode-product-camera-title">Scan product barcode</h2>
-              <p>Hold barcode inside frame to auto-fill barcode</p>
+              <h2 id="barcode-product-camera-title">Scan barcode or QR code</h2>
+              <p>Supports all 1D barcodes &amp; QR codes · Tap preview to focus</p>
             </div>
             <button type="button" class="barcode-camera-close" aria-label="Close barcode scanner" @click="closeBarcodeCamera">
               <X :size="19" />
             </button>
           </header>
-          <div class="barcode-camera-viewfinder-wrap">
+          <div class="barcode-camera-viewfinder-wrap" @click="handleCameraTapToFocus">
             <video ref="cameraVideo" class="barcode-camera-preview" autoplay muted playsinline></video>
+            <div class="barcode-camera-overlay-controls" @click.stop>
+              <button
+                v-if="cameraCaps.torchSupported"
+                type="button"
+                class="camera-overlay-pill"
+                :class="{ active: cameraCaps.torchOn }"
+                :aria-pressed="cameraCaps.torchOn"
+                aria-label="Toggle camera flash"
+                @click="toggleCameraTorch"
+              >
+                <Zap :size="15" />
+                <span>{{ cameraCaps.torchOn ? 'Flash On' : 'Flash' }}</span>
+              </button>
+              <button
+                v-if="cameraCaps.canSwitchCamera"
+                type="button"
+                class="camera-overlay-pill"
+                aria-label="Switch rear camera lens"
+                @click="cycleRearCamera"
+              >
+                <RefreshCw :size="14" />
+                <span>Lens</span>
+              </button>
+            </div>
             <div class="barcode-scan-reticle">
               <div class="reticle-corner tl"></div>
               <div class="reticle-corner tr"></div>
               <div class="reticle-corner bl"></div>
               <div class="reticle-corner br"></div>
               <div class="reticle-laser-line"></div>
+            </div>
+            <div
+              v-if="cameraFocusRing"
+              :key="cameraFocusRing.id"
+              class="camera-tap-focus-ring"
+              :style="{ left: `${cameraFocusRing.x}px`, top: `${cameraFocusRing.y}px` }"
+            ></div>
+            <div
+              v-if="cameraCaps.zoomSupported && cameraCaps.zoomPresets.length > 1"
+              class="camera-zoom-pills"
+              @click.stop
+            >
+              <button
+                v-for="preset in cameraCaps.zoomPresets"
+                :key="preset"
+                type="button"
+                class="camera-zoom-pill"
+                :class="{ active: Math.abs(cameraCaps.zoomCurrent - preset) < 0.22 }"
+                @click="selectCameraZoom(preset)"
+              >
+                {{ preset }}x
+              </button>
             </div>
           </div>
           <p v-if="cameraError" class="barcode-camera-error" role="alert">{{ cameraError }}</p>
@@ -2444,6 +2610,16 @@ onUnmounted(() => {
   top: 0;
 }
 
+.table-product-name,
+.table-category-name {
+  display: block;
+  width: 100%;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .virtual-list-row:hover {
   background-color: var(--bg-surface);
 }
@@ -2456,12 +2632,37 @@ onUnmounted(() => {
 }
 
 .products-list-header {
-  grid-template-columns: repeat(7, minmax(110px, 1fr));
+  grid-template-columns: minmax(130px, 1.1fr) minmax(100px, 0.2fr) minmax(100px, 0.35fr) minmax(114px, 0.35fr) minmax(100px, 0.2fr) minmax(48px, 0.4fr) minmax(120px, 0.35fr);
   min-width: 770px;
 }
 
+.products-list-header > span:nth-child(2) {
+  padding-left: 0.4rem;
+  padding-right: 0.4rem;
+}
+
+.products-list-header > span:nth-child(3) {
+  padding-left: 0.4rem;
+  padding-right: 0.4rem;
+}
+
+.products-list-header > span:nth-child(4) {
+  padding-left: 0.4rem;
+  padding-right: 0.4rem;
+}
+
+.products-list-header > span:nth-child(5) {
+  padding-left: 0.4rem;
+  padding-right: 0.4rem;
+}
+
+.products-list-header > span:nth-child(7) {
+  padding-left: 0.15rem;
+  padding-right: 0.15rem;
+}
+
 .products-list-header.with-actions {
-  grid-template-columns: repeat(8, minmax(110px, 1fr));
+  grid-template-columns: minmax(130px, 1.1fr) minmax(100px, 0.2fr) minmax(100px, 0.35fr) minmax(114px, 0.35fr) minmax(100px, 0.2fr) minmax(48px, 0.4fr) minmax(120px, 0.35fr) minmax(80px, 0.45fr);
   min-width: 880px;
 }
 
@@ -3285,6 +3486,90 @@ tbody tr:hover {
 @keyframes productLaserSweep {
   0% { transform: translateY(-35px); opacity: 0.7; }
   100% { transform: translateY(35px); opacity: 1; }
+}
+
+.barcode-camera-overlay-controls {
+  position: absolute;
+  top: 10px;
+  right: 10px;
+  z-index: 3;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.camera-overlay-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 6px 11px;
+  border-radius: 999px;
+  border: 1px solid rgba(148, 163, 184, 0.35);
+  background: rgba(2, 6, 23, 0.72);
+  backdrop-filter: blur(8px);
+  color: #f1f5f9;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.camera-overlay-pill.active {
+  background: rgba(250, 204, 21, 0.22);
+  border-color: #facc15;
+  color: #fde047;
+}
+
+.camera-zoom-pills {
+  position: absolute;
+  bottom: 10px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 3;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px;
+  border-radius: 999px;
+  background: rgba(2, 6, 23, 0.72);
+  backdrop-filter: blur(8px);
+  border: 1px solid rgba(148, 163, 184, 0.28);
+}
+
+.camera-zoom-pill {
+  min-width: 38px;
+  height: 26px;
+  padding: 0 8px;
+  border-radius: 999px;
+  border: 0;
+  background: transparent;
+  color: #cbd5e1;
+  font-size: 11.5px;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.camera-zoom-pill.active {
+  background: #38bdf8;
+  color: #020617;
+}
+
+.camera-tap-focus-ring {
+  position: absolute;
+  width: 54px;
+  height: 54px;
+  margin-left: -27px;
+  margin-top: -27px;
+  border: 2px solid #38bdf8;
+  border-radius: 50%;
+  box-shadow: 0 0 12px rgba(56, 189, 248, 0.55);
+  pointer-events: none;
+  animation: productCameraTapFocus 0.7s ease-out forwards;
+}
+
+@keyframes productCameraTapFocus {
+  0% { transform: scale(1.35); opacity: 1; }
+  60% { transform: scale(0.92); opacity: 0.95; }
+  100% { transform: scale(1); opacity: 0; }
 }
 
 .barcode-camera-status,
@@ -4847,7 +5132,7 @@ tbody tr:hover {
 
   .product-grid-card {
     min-width: 0;
-    padding: 10px;
+    padding: 8px;
     height: 100%;
     box-sizing: border-box;
     display: flex;
@@ -4981,7 +5266,6 @@ tbody tr:hover {
   }
 
   .product-grid-actions button.delete {
-    grid-column: 1 / -1;
     min-height: 28px;
     color: #f87171 !important;
     border-color: rgba(239, 68, 68, 0.25) !important;
@@ -5126,6 +5410,105 @@ tbody tr:hover {
     border: none !important;
     outline: none !important;
     box-shadow: none !important;
+  }
+
+  [data-theme='light'] .product-editor-modal {
+    background: #ffffff !important;
+    color: #0f172a;
+    color-scheme: light;
+  }
+
+  [data-theme='light'] .product-editor-modal .modal-header {
+    background: #f8fafc !important;
+    border-bottom: 1px solid #e2e8f0 !important;
+  }
+
+  [data-theme='light'] .product-editor-modal .modal-title-group h3 {
+    color: #0f172a !important;
+  }
+
+  [data-theme='light'] .product-editor-modal .modal-subtitle,
+  [data-theme='light'] .product-editor-modal .photo-helper-text {
+    color: #64748b !important;
+  }
+
+  [data-theme='light'] .product-editor-modal .close-btn {
+    color: #475569 !important;
+    background: #ffffff !important;
+    border: 1px solid #cbd5e1 !important;
+  }
+
+  [data-theme='light'] .product-editor-modal .standalone-form-group label {
+    color: #334155 !important;
+  }
+
+  [data-theme='light'] .product-editor-modal .standalone-form-group input,
+  [data-theme='light'] .product-editor-modal .standalone-form-group select,
+  [data-theme='light'] .product-editor-modal .standalone-currency-input {
+    color: #0f172a !important;
+    background-color: #ffffff !important;
+    border: 1px solid #cbd5e1 !important;
+  }
+
+  [data-theme='light'] .product-editor-modal .standalone-form-group input:focus,
+  [data-theme='light'] .product-editor-modal .standalone-form-group select:focus,
+  [data-theme='light'] .product-editor-modal .standalone-currency-input:focus-within {
+    border-color: #0284c7 !important;
+    box-shadow: 0 0 0 3px rgba(2, 132, 199, 0.14) !important;
+  }
+
+  [data-theme='light'] .product-editor-modal .standalone-form-group select,
+  [data-theme='light'] .product-editor-modal .modal-select {
+    color: #0f172a !important;
+    background-color: #ffffff !important;
+    background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='16' height='16' viewBox='0 0 24 24' fill='none' stroke='%2364748b' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpolyline points='6 9 12 15 18 9'%3E%3C/polyline%3E%3C/svg%3E") !important;
+  }
+
+  [data-theme='light'] .product-editor-modal .standalone-currency-input .currency-tag {
+    color: #475569 !important;
+    background-color: #f1f5f9 !important;
+    border-right-color: #cbd5e1 !important;
+  }
+
+  [data-theme='light'] .product-editor-modal .standalone-section-title {
+    color: #0369a1 !important;
+  }
+
+  [data-theme='light'] .product-editor-modal .section-title-line {
+    background: #bae6fd !important;
+  }
+
+  [data-theme='light'] .product-editor-modal .photo-preview-card {
+    background-color: #f1f5f9 !important;
+    border-color: #cbd5e1 !important;
+    box-shadow: 0 5px 16px rgba(15, 23, 42, 0.12) !important;
+  }
+
+  [data-theme='light'] .product-editor-modal .photo-change-bar {
+    color: #0369a1 !important;
+    background: rgba(248, 250, 252, 0.96) !important;
+    border-top: 1px solid #e2e8f0;
+  }
+
+  [data-theme='light'] .product-editor-modal .photo-change-bar:hover {
+    color: #075985 !important;
+    background: #e0f2fe !important;
+  }
+
+  [data-theme='light'] .product-editor-modal .barcode-btn-cam,
+  [data-theme='light'] .product-editor-modal .barcode-btn-scan {
+    color: #0369a1 !important;
+    background-color: #f1f5f9 !important;
+    border-color: #cbd5e1 !important;
+  }
+
+  [data-theme='light'] .product-editor-modal .pricing-profit-summary {
+    color: #64748b !important;
+  }
+
+  [data-theme='light'] .product-editor-modal .modal-footer {
+    background: #f8fafc !important;
+    border-top: 1px solid #e2e8f0 !important;
   }
 }
 

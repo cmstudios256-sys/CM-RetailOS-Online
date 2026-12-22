@@ -2,6 +2,7 @@ package httpapi
 
 import (
 	"context"
+	"crypto/subtle"
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
@@ -878,6 +879,12 @@ func (s *Server) getSettingsPreferences(w http.ResponseWriter, r *http.Request) 
 	}
 	prefs := make(map[string]any)
 	_ = json.Unmarshal(rawPrefs, &prefs)
+	if claims.Role == "cashier" {
+		if appSettings, ok := prefs["applicationSettings"].(map[string]any); ok {
+			// Cashiers may verify the PIN, but must not receive its configured value.
+			appSettings["discountPin"] = ""
+		}
+	}
 	userPerms := make([]string, 0)
 	_ = json.Unmarshal(rawUserPerms, &userPerms)
 
@@ -958,6 +965,51 @@ func (s *Server) updateSettingsPreferences(w http.ResponseWriter, r *http.Reques
 	saved := make(map[string]any)
 	_ = json.Unmarshal(savedRaw, &saved)
 	writeJSON(w, http.StatusOK, map[string]any{"preferences": saved})
+}
+
+func (s *Server) verifyDiscountPIN(w http.ResponseWriter, r *http.Request) {
+	if claimsFrom(r).Role != "cashier" {
+		writeJSON(w, http.StatusOK, map[string]bool{"valid": false})
+		return
+	}
+	var input struct {
+		PIN string `json:"pin"`
+	}
+	if !decodeJSON(w, r, &input) {
+		return
+	}
+	valid, err := s.matchesConfiguredDiscountPIN(r.Context(), claimsFrom(r).ShopID, input.PIN)
+	if err != nil {
+		log.Printf("verify discount PIN for shop %s: %v", claimsFrom(r).ShopID, err)
+		writeError(w, http.StatusInternalServerError, "request_failed", "The supervisor PIN could not be checked.")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"valid": valid})
+}
+
+func (s *Server) matchesConfiguredDiscountPIN(ctx context.Context, shopID, candidate string) (bool, error) {
+	if len(candidate) != 4 {
+		return false, nil
+	}
+	for _, digit := range candidate {
+		if digit < '0' || digit > '9' {
+			return false, nil
+		}
+	}
+	var required bool
+	var configured string
+	err := s.db.QueryRowContext(ctx, `
+		SELECT COALESCE(preferences#>>'{applicationSettings,requirePinForDiscounts}', 'false') = 'true',
+			COALESCE(preferences#>>'{applicationSettings,discountPin}', '')
+		FROM shops WHERE id = $1`, shopID,
+	).Scan(&required, &configured)
+	if err != nil {
+		return false, err
+	}
+	if !required || len(configured) != 4 {
+		return false, nil
+	}
+	return subtle.ConstantTimeCompare([]byte(candidate), []byte(configured)) == 1, nil
 }
 
 func (s *Server) updateTeamMemberPermissions(w http.ResponseWriter, r *http.Request) {
@@ -1665,7 +1717,7 @@ func normalizeProductInput(w http.ResponseWriter, input *productInput, includeQu
 	if !validLength(input.Name, 1, 160) ||
 		!validLength(input.SKU, 0, 80) ||
 		!validLength(input.Category, 0, 80) ||
-		!validLength(input.Barcode, 0, 120) ||
+		!validLength(input.Barcode, 0, 512) ||
 		!validLength(input.Unit, 1, 32) ||
 		!isValidAmount(input.SellingPrice) ||
 		input.SellingPrice == 0 ||
@@ -1734,10 +1786,11 @@ func writeProductDatabaseError(w http.ResponseWriter, err error, message string)
 }
 
 type checkoutRequest struct {
-	CustomerName  string         `json:"customerName"`
-	PaymentMethod string         `json:"paymentMethod"`
-	Discount      float64        `json:"discount"`
-	Items         []checkoutItem `json:"items"`
+	CustomerName          string         `json:"customerName"`
+	PaymentMethod         string         `json:"paymentMethod"`
+	Discount              float64        `json:"discount"`
+	DiscountSupervisorPIN string         `json:"discountSupervisorPin"`
+	Items                 []checkoutItem `json:"items"`
 }
 
 type checkoutItem struct {
@@ -1784,9 +1837,29 @@ func (s *Server) checkout(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid_discount", "Discount must be a non-negative amount with at most two decimal places.")
 		return
 	}
-	if input.Discount > 0 && claimsFrom(r).Role != "owner" && claimsFrom(r).Role != "manager" {
-		writeError(w, http.StatusForbidden, "discount_not_allowed", "Only an owner or manager can apply a discount.")
-		return
+	if input.Discount > 0 {
+		role := claimsFrom(r).Role
+		if role != "owner" && role != "manager" {
+			if role != "cashier" {
+				writeError(w, http.StatusForbidden, "discount_not_allowed", "This account cannot apply a discount.")
+				return
+			}
+			var pinRequired bool
+			var configuredPIN string
+			if err := s.db.QueryRowContext(r.Context(), `
+				SELECT COALESCE(preferences#>>'{applicationSettings,requirePinForDiscounts}', 'false') = 'true',
+					COALESCE(preferences#>>'{applicationSettings,discountPin}', '')
+				FROM shops WHERE id = $1`, claimsFrom(r).ShopID,
+			).Scan(&pinRequired, &configuredPIN); err != nil {
+				log.Printf("load discount PIN configuration for shop %s: %v", claimsFrom(r).ShopID, err)
+				writeError(w, http.StatusInternalServerError, "request_failed", "The discount approval could not be checked.")
+				return
+			}
+			if pinRequired && (len(configuredPIN) != 4 || len(input.DiscountSupervisorPIN) != 4 || subtle.ConstantTimeCompare([]byte(configuredPIN), []byte(input.DiscountSupervisorPIN)) != 1) {
+				writeError(w, http.StatusForbidden, "discount_pin_required", "A valid supervisor PIN is required to apply this discount.")
+				return
+			}
+		}
 	}
 	if len(input.Items) == 0 || len(input.Items) > 100 {
 		writeError(w, http.StatusBadRequest, "invalid_cart", "A sale must contain between 1 and 100 products.")

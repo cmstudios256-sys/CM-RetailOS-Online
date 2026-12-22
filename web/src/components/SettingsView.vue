@@ -1,10 +1,13 @@
 <script setup lang="ts">
 import { ref, computed, onMounted, onUnmounted, watch } from 'vue'
+import { appVersion } from '../version'
 import {
   Building,
   Palette,
   Printer,
   Bluetooth,
+  Usb,
+  Cable,
   ShoppingCart,
   Info,
   Search,
@@ -39,13 +42,22 @@ import { apiRequest, formatTime, getComplementaryColor, readOnlinePrefs, syncOnl
 import { openPrintDocument, escapeHtml } from '../utils/reporting'
 import {
   requestWebBluetoothDevice,
-  buildEscPosTestPrint,
-  sendToBluetoothPrinter,
   isWebBluetoothSupported,
   isBluetoothPrinterConnected,
   disconnectBluetoothPrinter,
-  autoConnectSavedBluetoothPrinter,
 } from '../utils/bluetoothPrinter'
+import {
+  autoConnectSavedDirectPrinters,
+  canUseDirectTransport,
+  disconnectSerialPrinter,
+  disconnectUsbPrinter,
+  isDirectPrinterLiveConnected,
+  isWebSerialSupported,
+  isWebUsbSupported,
+  requestWebSerialPrinter,
+  requestWebUsbPrinter,
+  sendTestToDirectPrinter,
+} from '../utils/directPrinter'
 import { useMobileOrTabletBreakpoint, usePhoneBreakpoint } from '../utils/breakpoints'
 import CustomSelect from './CustomSelect.vue'
 
@@ -67,6 +79,7 @@ const props = defineProps<{
   userName?: string
   userEmail?: string
   userUsername?: string
+  initialTab?: string
 }>()
 
 const emit = defineEmits<{
@@ -102,6 +115,10 @@ type PrinterConfig = {
   paperWidth: string
   characterWidth: number
   isDefault: boolean
+  usbVendorId?: number
+  usbProductId?: number
+  usbSerialNumber?: string
+  baudRate?: number
   capabilities: {
     supportsCut: boolean
     supportsQRCode: boolean
@@ -126,8 +143,7 @@ const LOCAL_PRINTERS_KEY = 'cm_retailos_online_printers_v1'
 const LOCAL_JOBS_KEY = 'cm_retailos_online_print_jobs_v1'
 const LOCAL_STAFF_PERMS_KEY = 'cm_retailos_online_staff_perms_v1'
 
-const appVersion = 'v3.0.9'
-const activeTab = ref('business-info')
+const activeTab = ref(props.initialTab || 'business-info')
 const settingsLoading = ref(true)
 const isSavingConfig = ref(false)
 const saveFeedback = ref<{ type: 'success' | 'error'; message: string } | null>(null)
@@ -138,6 +154,10 @@ function showToast(type: 'success' | 'error', message: string) {
     if (saveFeedback.value?.message === message) {
       saveFeedback.value = null
     }
+
+    watch(() => props.initialTab, (nextTab) => {
+      if (nextTab) activeTab.value = nextTab
+    })
   }, 3500)
 }
 
@@ -759,6 +779,13 @@ const handleGeneralAppSettingChange = () => {
   persistLocalPrefs()
 }
 
+const updateDiscountPin = (event: Event) => {
+  const input = event.target as HTMLInputElement
+  const pin = input.value.replace(/\D/g, '').slice(0, 4)
+  input.value = pin
+  appSettings.value.applicationSettings.discountPin = pin
+}
+
 const handleLocalizationAppSettingChange = () => {
   persistLocalPrefs()
 }
@@ -804,12 +831,160 @@ const displayedPrinters = computed(() => {
 })
 
 const isPairingBluetooth = ref(false)
+const isPairingUsb = ref(false)
+const isPairingSerial = ref(false)
+const reconnectPrinterId = ref<string | null>(null)
 const isBtConnectedLive = ref(isBluetoothPrinterConnected())
+const webUsbSupported = computed(() => isWebUsbSupported())
+const webSerialSupported = computed(() => isWebSerialSupported())
+
+function refreshPrinterStatuses() {
+  for (const p of configuredPrinters.value) {
+    if (p.connectionType === 'bluetooth' || p.connectionType === 'usb' || p.connectionType === 'serial') {
+      const connected = canUseDirectTransport(p) ? isDirectPrinterLiveConnected(p) : true
+      printerStatuses.value[p.id] = {
+        isOnline: connected,
+        stateDescription: connected ? 'Connected' : 'Disconnected',
+      }
+    } else {
+      printerStatuses.value[p.id] = { isOnline: true, stateDescription: 'Ready' }
+    }
+  }
+}
 
 function handleBtStatusUpdate(e: Event) {
   const detail = (e as CustomEvent).detail
   if (detail) {
     isBtConnectedLive.value = detail.connected
+  }
+  refreshPrinterStatuses()
+}
+
+function handleDirectStatusUpdate() {
+  refreshPrinterStatuses()
+}
+
+async function handleQuickPairUsb() {
+  isPairingUsb.value = true
+  try {
+    const dev = await requestWebUsbPrinter()
+    if (dev) {
+      const entry: PrinterConfig = {
+        id: `usb_${dev.usbVendorId.toString(16)}_${dev.usbProductId.toString(16)}`,
+        name: dev.name,
+        protocol: 'escpos',
+        address: dev.address,
+        connectionType: 'usb',
+        paperWidth: dev.paperWidthHint,
+        characterWidth: dev.paperWidthHint === '58mm' ? 32 : 48,
+        isDefault: true,
+        usbVendorId: dev.usbVendorId,
+        usbProductId: dev.usbProductId,
+        usbSerialNumber: dev.usbSerialNumber,
+        capabilities: {
+          supportsCut: true,
+          supportsQRCode: true,
+          supportsBarcode: true,
+          supportsStatus: true,
+          maxColumns: dev.paperWidthHint === '58mm' ? 32 : 48,
+        },
+      }
+      configuredPrinters.value = configuredPrinters.value.filter(p => p.id !== entry.id)
+      configuredPrinters.value.push(entry)
+      configuredPrinters.value.forEach(p => { p.isDefault = p.id === entry.id })
+      appSettings.value.receiptsSettings.paperWidth = entry.paperWidth
+      savePrintersToStorage()
+      persistLocalPrefs()
+      refreshPrinterStatuses()
+      showToast('success', `Connected USB printer "${dev.name}" for silent direct printing!`)
+    }
+  } catch (err: any) {
+    showToast('error', err?.message || 'Could not pair USB thermal printer.')
+  } finally {
+    isPairingUsb.value = false
+  }
+}
+
+async function handlePairUsb() {
+  isPairingUsb.value = true
+  try {
+    const dev = await requestWebUsbPrinter()
+    if (dev) {
+      printerForm.value.name = dev.name
+      printerForm.value.address = dev.address
+      printerForm.value.connectionType = 'usb'
+      printerForm.value.paperWidth = dev.paperWidthHint
+      printerForm.value.characterWidth = dev.paperWidthHint === '58mm' ? 32 : 48
+      printerForm.value.usbVendorId = dev.usbVendorId
+      printerForm.value.usbProductId = dev.usbProductId
+      printerForm.value.usbSerialNumber = dev.usbSerialNumber
+      showToast('success', `Connected to ${dev.name}.`)
+    }
+  } catch (err: any) {
+    showToast('error', err?.message || 'USB printer pairing failed.')
+  } finally {
+    isPairingUsb.value = false
+  }
+}
+
+async function handlePairSerial() {
+  isPairingSerial.value = true
+  try {
+    const targetBaud = printerForm.value.baudRate || 9600
+    const dev = await requestWebSerialPrinter(targetBaud)
+    if (dev) {
+      printerForm.value.name = dev.name
+      printerForm.value.address = dev.address
+      printerForm.value.connectionType = 'serial'
+      printerForm.value.baudRate = dev.baudRate
+      printerForm.value.usbVendorId = dev.usbVendorId
+      printerForm.value.usbProductId = dev.usbProductId
+      showToast('success', `Connected to ${dev.name}.`)
+    }
+  } catch (err: any) {
+    showToast('error', err?.message || 'Serial / COM port connection failed.')
+  } finally {
+    isPairingSerial.value = false
+  }
+}
+
+async function handleReconnectPrinterCard(printer: PrinterConfig) {
+  reconnectPrinterId.value = printer.id
+  try {
+    if (printer.connectionType === 'usb') {
+      const dev = await requestWebUsbPrinter()
+      if (dev) {
+        printer.usbVendorId = dev.usbVendorId
+        printer.usbProductId = dev.usbProductId
+        printer.usbSerialNumber = dev.usbSerialNumber
+        printer.address = dev.address
+        savePrintersToStorage()
+        showToast('success', `Reconnected to ${printer.name}.`)
+      }
+    } else if (printer.connectionType === 'serial') {
+      const dev = await requestWebSerialPrinter(printer.baudRate || 9600)
+      if (dev) {
+        printer.usbVendorId = dev.usbVendorId
+        printer.usbProductId = dev.usbProductId
+        printer.baudRate = dev.baudRate
+        printer.address = dev.address
+        savePrintersToStorage()
+        showToast('success', `Reconnected to ${printer.name}.`)
+      }
+    } else if (printer.connectionType === 'bluetooth') {
+      const dev = await requestWebBluetoothDevice()
+      if (dev) {
+        printer.address = dev.id || dev.name
+        isBtConnectedLive.value = true
+        savePrintersToStorage()
+        showToast('success', `Reconnected to ${dev.name}.`)
+      }
+    }
+    refreshPrinterStatuses()
+  } catch (err: any) {
+    showToast('error', err?.message || `Could not connect to ${printer.name}.`)
+  } finally {
+    reconnectPrinterId.value = null
   }
 }
 
@@ -909,9 +1084,7 @@ function loadPrinters() {
   try {
     const raw = localStorage.getItem(LOCAL_PRINTERS_KEY)
     configuredPrinters.value = raw ? JSON.parse(raw) : []
-    for (const p of configuredPrinters.value) {
-      printerStatuses.value[p.id] = { isOnline: true, stateDescription: 'Ready' }
-    }
+    refreshPrinterStatuses()
     const rawJobs = localStorage.getItem(LOCAL_JOBS_KEY)
     printJobs.value = rawJobs ? JSON.parse(rawJobs) : []
   } catch {
@@ -1075,8 +1248,16 @@ function handleDeletePrinter(printer: PrinterConfig) {
 
 function confirmDeletePrinter() {
   if (!printerToDelete.value) return
-  const removedName = printerToDelete.value.name
-  configuredPrinters.value = configuredPrinters.value.filter(p => p.id !== printerToDelete.value?.id)
+  const removed = printerToDelete.value
+  const removedName = removed.name
+  if (removed.connectionType === 'usb') {
+    void disconnectUsbPrinter()
+  } else if (removed.connectionType === 'serial') {
+    void disconnectSerialPrinter()
+  } else if (removed.connectionType === 'bluetooth') {
+    disconnectBluetoothPrinter()
+  }
+  configuredPrinters.value = configuredPrinters.value.filter(p => p.id !== removed.id)
   if (configuredPrinters.value.length > 0 && !configuredPrinters.value.some(p => p.isDefault)) {
     configuredPrinters.value[0].isDefault = true
   }
@@ -1088,19 +1269,16 @@ function confirmDeletePrinter() {
 
 async function handleTestPrinterCard(printer: PrinterConfig) {
   isTestingPrinterId.value = printer.id
-  if (printer.connectionType === 'bluetooth' || isMobile.value) {
+  if (canUseDirectTransport(printer) || (isMobile.value && printer.connectionType === 'bluetooth')) {
     try {
-      const width = (printer.paperWidth === '80mm' ? '80mm' : '58mm') as '58mm' | '80mm'
-      const bytes = buildEscPosTestPrint(printer.name, width)
-      const res = await sendToBluetoothPrinter(printer as any, bytes)
-      printJobs.value.unshift({
-        id: `job-${Date.now()}`,
-        receiptId: 'TEST-BT',
-        printerName: printer.name,
-        status: 'completed',
-        createdAt: new Date().toISOString(),
-      })
-      savePrintersToStorage()
+      const res = await sendTestToDirectPrinter(printer)
+      try {
+        const rawJobs = localStorage.getItem(LOCAL_JOBS_KEY)
+        if (rawJobs) printJobs.value = JSON.parse(rawJobs)
+      } catch {
+        // ignore storage read error
+      }
+      refreshPrinterStatuses()
       showToast('success', res.message || `Test receipt printed to ${printer.name}!`)
     } catch (err: any) {
       showToast('error', err?.message || `Failed to print test receipt to ${printer.name}.`)
@@ -1297,7 +1475,7 @@ watch(() => newUser.value.role, (newRole) => {
   if (newRole === 'Manager') {
     newUser.value.permissions = allPermissions.value.map(p => p.id)
   } else {
-    newUser.value.permissions = ['page_pos', 'page_sales_history']
+    newUser.value.permissions = []
   }
 }, { immediate: true })
 
@@ -1366,7 +1544,7 @@ function openAddUserModal() {
     username: '',
     role: 'Cashier',
     password: '',
-    permissions: ['page_pos', 'page_sales_history'],
+    permissions: [],
   }
   showAddUserModal.value = true
 }
@@ -1492,10 +1670,11 @@ function handleExternalPrefsUpdate() {
 onMounted(() => {
   window.addEventListener('online-prefs-updated', handleExternalPrefsUpdate)
   window.addEventListener('bluetooth-printer-status', handleBtStatusUpdate)
-  void autoConnectSavedBluetoothPrinter().catch(() => {})
+  window.addEventListener('direct-printer-status', handleDirectStatusUpdate)
+  loadPrinters()
+  void autoConnectSavedDirectPrinters().then(() => refreshPrinterStatuses()).catch(() => {})
   void loadSettings()
   void loadUsers()
-  loadPrinters()
 
   const params = new URLSearchParams(window.location.search)
   const gErr = params.get('google_error')
@@ -1514,6 +1693,7 @@ onMounted(() => {
 onUnmounted(() => {
   window.removeEventListener('online-prefs-updated', handleExternalPrefsUpdate)
   window.removeEventListener('bluetooth-printer-status', handleBtStatusUpdate)
+  window.removeEventListener('direct-printer-status', handleDirectStatusUpdate)
 })
 </script>
 
@@ -1853,7 +2033,7 @@ onUnmounted(() => {
                   </span>
                 </h3>
                 <span style="font-size: 12px; color: var(--text-muted); display: block; margin-top: 2px;">
-                  ESC/POS direct printing via Windows RAW Spooler, Network TCP/IP, or USB
+                  Silent ESC/POS direct printing via USB (WebUSB), USB Serial/COM, Bluetooth, or Windows Spooler
                 </span>
               </div>
               <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap;">
@@ -1904,8 +2084,20 @@ onUnmounted(() => {
                 </p>
                 <div style="display: flex; justify-content: center; gap: 10px; flex-wrap: wrap;">
                   <button
+                    v-if="!isMobile && webUsbSupported"
                     type="button"
                     class="btn btn-primary"
+                    style="padding: 8px 18px; font-size: 12px; display: inline-flex; align-items: center; gap: 6px;"
+                    @click="handleQuickPairUsb"
+                    :disabled="isPairingUsb"
+                  >
+                    <Usb :size="14" />
+                    <span>{{ isPairingUsb ? 'Pairing USB...' : 'Pair USB Printer (Plug & Play)' }}</span>
+                  </button>
+                  <button
+                    type="button"
+                    class="btn"
+                    :class="!isMobile && webUsbSupported ? 'btn-outline' : 'btn-primary'"
                     style="padding: 8px 18px; font-size: 12px; display: inline-flex; align-items: center; gap: 6px;"
                     @click="handlePairBluetoothMobile"
                     :disabled="isPairingBluetooth"
@@ -1955,6 +2147,18 @@ onUnmounted(() => {
                             <Bluetooth :size="12" /> BLUETOOTH
                           </span>
                           <span
+                            v-else-if="printer.connectionType === 'usb'"
+                            style="text-transform: uppercase; font-weight: 700; padding: 2px 7px; border-radius: 4px; background: rgba(16, 185, 129, 0.15); color: #34d399; display: inline-flex; align-items: center; gap: 4px; white-space: nowrap; font-size: 10px;"
+                          >
+                            <Usb :size="12" /> DIRECT USB
+                          </span>
+                          <span
+                            v-else-if="printer.connectionType === 'serial'"
+                            style="text-transform: uppercase; font-weight: 700; padding: 2px 7px; border-radius: 4px; background: rgba(168, 85, 247, 0.15); color: #c084fc; display: inline-flex; align-items: center; gap: 4px; white-space: nowrap; font-size: 10px;"
+                          >
+                            <Cable :size="12" /> USB SERIAL
+                          </span>
+                          <span
                             v-else
                             style="text-transform: uppercase; font-weight: 600; padding: 1px 6px; border-radius: 4px; background: rgba(255,255,255,0.06); color: var(--text-secondary); white-space: nowrap;"
                           >
@@ -1968,6 +2172,18 @@ onUnmounted(() => {
                     </div>
 
                     <div style="display: flex; align-items: center; gap: 6px; flex-wrap: wrap; flex-shrink: 0;">
+                      <button
+                        v-if="canUseDirectTransport(printer) && printerStatuses[printer.id]?.isOnline === false"
+                        type="button"
+                        class="btn btn-primary"
+                        style="padding: 5px 10px; font-size: 11px; display: flex; align-items: center; gap: 4px; white-space: nowrap;"
+                        @click="handleReconnectPrinterCard(printer)"
+                        :disabled="reconnectPrinterId === printer.id"
+                      >
+                        <RefreshCw :size="12" :class="{ 'spin-icon': reconnectPrinterId === printer.id }" />
+                        <span>{{ reconnectPrinterId === printer.id ? 'Connecting...' : 'Connect' }}</span>
+                      </button>
+
                       <button
                         type="button"
                         class="btn btn-outline"
@@ -2188,6 +2404,33 @@ onUnmounted(() => {
                   <button
                     type="button"
                     class="btn"
+                    :class="printerForm.connectionType === 'usb' ? 'btn-primary' : 'btn-outline'"
+                    style="padding: 8px 10px; font-size: 12px;"
+                    @click="printerForm.connectionType = 'usb'"
+                  >
+                    Direct USB
+                  </button>
+                  <button
+                    type="button"
+                    class="btn"
+                    :class="printerForm.connectionType === 'serial' ? 'btn-primary' : 'btn-outline'"
+                    style="padding: 8px 10px; font-size: 12px;"
+                    @click="printerForm.connectionType = 'serial'; if (!printerForm.baudRate) printerForm.baudRate = 9600"
+                  >
+                    USB Serial / COM
+                  </button>
+                  <button
+                    type="button"
+                    class="btn"
+                    :class="printerForm.connectionType === 'bluetooth' ? 'btn-primary' : 'btn-outline'"
+                    style="padding: 8px 10px; font-size: 12px;"
+                    @click="printerForm.connectionType = 'bluetooth'"
+                  >
+                    Bluetooth Wireless
+                  </button>
+                  <button
+                    type="button"
+                    class="btn"
                     :class="printerForm.connectionType === 'winraw' ? 'btn-primary' : 'btn-outline'"
                     style="padding: 8px 10px; font-size: 12px;"
                     @click="printerForm.connectionType = 'winraw'"
@@ -2197,29 +2440,11 @@ onUnmounted(() => {
                   <button
                     type="button"
                     class="btn"
-                    :class="printerForm.connectionType === 'bluetooth' || printerForm.connectionType === 'serial' ? 'btn-primary' : 'btn-outline'"
-                    style="padding: 8px 10px; font-size: 12px;"
-                    @click="printerForm.connectionType = 'bluetooth'"
-                  >
-                    Bluetooth Wireless
-                  </button>
-                  <button
-                    type="button"
-                    class="btn"
                     :class="printerForm.connectionType === 'tcp' ? 'btn-primary' : 'btn-outline'"
-                    style="padding: 8px 10px; font-size: 12px;"
+                    style="padding: 8px 10px; font-size: 12px; grid-column: 1 / -1;"
                     @click="printerForm.connectionType = 'tcp'"
                   >
                     Network TCP/IP
-                  </button>
-                  <button
-                    type="button"
-                    class="btn"
-                    :class="printerForm.connectionType === 'usb' ? 'btn-primary' : 'btn-outline'"
-                    style="padding: 8px 10px; font-size: 12px;"
-                    @click="printerForm.connectionType = 'usb'"
-                  >
-                    Direct USB
                   </button>
                 </div>
               </div>
@@ -2322,12 +2547,52 @@ onUnmounted(() => {
 
               <div
                 v-else-if="printerForm.connectionType === 'serial'"
-                style="background: rgba(255,255,255,0.03); border: 1px solid var(--border-subtle); border-radius: 8px; padding: 12px; display: flex; flex-direction: column; gap: 10px;"
+                style="background: rgba(168, 85, 247, 0.06); border: 1px solid rgba(168, 85, 247, 0.25); border-radius: 10px; padding: 14px; display: flex; flex-direction: column; gap: 12px;"
               >
-                <div class="input-group full-width">
-                  <label style="font-size: 12px;">Serial / COM Port Name *</label>
-                  <input type="text" v-model="printerForm.address" placeholder="e.g. COM3 or COM5" />
+                <div style="display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px;">
+                  <div>
+                    <label style="font-size: 13px; font-weight: 700; color: #c084fc; margin: 0; display: flex; align-items: center; gap: 6px;">
+                      <Cable :size="16" />
+                      <span>USB Serial / Virtual COM (WebSerial)</span>
+                    </label>
+                    <span style="font-size: 11px; color: var(--text-muted); display: block; margin-top: 2px;">
+                      Select your printer's COM port once for silent ESC/POS receipt printing
+                    </span>
+                  </div>
+                  <button
+                    v-if="webSerialSupported"
+                    type="button"
+                    class="btn btn-primary"
+                    style="padding: 6px 12px; font-size: 12px; display: flex; align-items: center; gap: 6px;"
+                    @click="handlePairSerial"
+                    :disabled="isPairingSerial"
+                  >
+                    <RefreshCw :size="13" :class="{ 'spin-icon': isPairingSerial }" />
+                    <span>{{ isPairingSerial ? 'Connecting...' : 'Select Serial / COM Port' }}</span>
+                  </button>
                 </div>
+
+                <div style="display: grid; grid-template-columns: 1fr 140px; gap: 10px;">
+                  <div class="input-group">
+                    <label style="font-size: 12px;">Serial / COM Port Label *</label>
+                    <input type="text" v-model="printerForm.address" placeholder="e.g. COM3 or USB-Serial" />
+                  </div>
+                  <div class="input-group">
+                    <label style="font-size: 12px;">Baud Rate</label>
+                    <select
+                      v-model.number="printerForm.baudRate"
+                      style="width: 100%; padding: 8px; border-radius: 6px; background: var(--bg-surface); border: 1px solid var(--border-color); color: var(--text-primary);"
+                    >
+                      <option :value="9600">9600</option>
+                      <option :value="19200">19200</option>
+                      <option :value="38400">38400</option>
+                      <option :value="115200">115200</option>
+                    </select>
+                  </div>
+                </div>
+                <span v-if="!webSerialSupported" style="font-size: 11px; color: #f59e0b;">
+                  WebSerial is not supported in this browser. Use Google Chrome or Microsoft Edge for silent COM-port printing.
+                </span>
               </div>
 
               <div
@@ -2342,12 +2607,38 @@ onUnmounted(() => {
 
               <div
                 v-else
-                style="background: rgba(255,255,255,0.03); border: 1px solid var(--border-subtle); border-radius: 8px; padding: 12px; display: flex; flex-direction: column; gap: 10px;"
+                style="background: rgba(16, 185, 129, 0.05); border: 1px solid rgba(16, 185, 129, 0.25); border-radius: 10px; padding: 14px; display: flex; flex-direction: column; gap: 12px;"
               >
-                <div class="input-group full-width">
-                  <label style="font-size: 12px;">USB Device Port / Path</label>
-                  <input type="text" v-model="printerForm.address" placeholder="USB001 or printer name" />
+                <div style="display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px;">
+                  <div>
+                    <label style="font-size: 13px; font-weight: 700; color: #34d399; margin: 0; display: flex; align-items: center; gap: 6px;">
+                      <Usb :size="16" />
+                      <span>Direct USB Thermal Printer (WebUSB)</span>
+                    </label>
+                    <span style="font-size: 11px; color: var(--text-muted); display: block; margin-top: 2px;">
+                      Plug in your 58mm or 80mm USB thermal printer and pair once for silent printing
+                    </span>
+                  </div>
+                  <button
+                    v-if="webUsbSupported"
+                    type="button"
+                    class="btn btn-primary"
+                    style="padding: 6px 12px; font-size: 12px; display: flex; align-items: center; gap: 6px;"
+                    @click="handlePairUsb"
+                    :disabled="isPairingUsb"
+                  >
+                    <RefreshCw :size="13" :class="{ 'spin-icon': isPairingUsb }" />
+                    <span>{{ isPairingUsb ? 'Scanning...' : 'Scan & Pair USB Printer' }}</span>
+                  </button>
                 </div>
+
+                <div class="input-group full-width">
+                  <label style="font-size: 12px;">USB Device Identifier / Port</label>
+                  <input type="text" v-model="printerForm.address" placeholder="Pair via WebUSB or enter USB001" />
+                </div>
+                <span v-if="!webUsbSupported" style="font-size: 11px; color: #f59e0b;">
+                  WebUSB is not supported in this browser. Use Google Chrome or Microsoft Edge for silent direct USB printing.
+                </span>
               </div>
 
               <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 12px;">
@@ -2520,6 +2811,37 @@ onUnmounted(() => {
                   <input type="checkbox" v-model="appSettings.applicationSettings.autoClearCart" @change="handleGeneralAppSettingChange" />
                   <span class="slider round"></span>
                 </label>
+              </div>
+              <div
+                class="toggle-group clickable-toggle-row"
+                @click="appSettings.applicationSettings.requirePinForDiscounts = !appSettings.applicationSettings.requirePinForDiscounts; handleGeneralAppSettingChange()"
+              >
+                <div class="toggle-info">
+                  <span class="toggle-label">Require PIN for Discounts</span>
+                  <span class="toggle-desc">Cashiers need a supervisor PIN before entering a discount.</span>
+                </div>
+                <label class="switch" @click.stop>
+                  <input type="checkbox" v-model="appSettings.applicationSettings.requirePinForDiscounts" @change="handleGeneralAppSettingChange" />
+                  <span class="slider round"></span>
+                </label>
+              </div>
+              <div v-if="appSettings.applicationSettings.requirePinForDiscounts" class="toggle-group discount-pin-setting-row">
+                <div class="toggle-info">
+                  <span class="toggle-label">Set Supervisor PIN</span>
+                  <span class="toggle-desc">Enter a 4 digit PIN to approve cashier discounts.</span>
+                </div>
+                <input
+                  :value="appSettings.applicationSettings.discountPin || ''"
+                  type="password"
+                  inputmode="numeric"
+                  autocomplete="new-password"
+                  maxlength="4"
+                  placeholder="••••"
+                  aria-label="Set 4 digit supervisor PIN"
+                  class="discount-pin-setting-input"
+                  @input="updateDiscountPin"
+                  @change="handleGeneralAppSettingChange"
+                />
               </div>
               <div
                 class="toggle-group clickable-toggle-row"
@@ -2758,32 +3080,21 @@ onUnmounted(() => {
       <template v-else-if="!isMobile && activeTab === 'users-staff'">
         <div
           v-if="props.role.toLowerCase() === 'owner'"
-          class="table-container"
-          style="padding: 20px 24px; margin-bottom: 18px; display: flex; flex-direction: column; gap: 14px;"
+          class="table-container staff-credentials-card"
         >
-          <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 12px;">
-            <div style="display: flex; align-items: center; gap: 10px;">
-              <span style="width: 34px; height: 34px; border-radius: 9px; display: grid; place-items: center; background: rgba(56, 189, 248, 0.12); color: #38bdf8; border: 1px solid rgba(56, 189, 248, 0.25);">
+          <div class="staff-section-heading">
+            <div class="staff-section-icon">
+              <span>
                 <UserCheck :size="17" />
               </span>
-              <div>
-                <h3 style="margin: 0; font-size: 15px; font-weight: 700; color: var(--text-primary);">Admin Terminal Credentials</h3>
-                <p style="margin: 2px 0 0; font-size: 12.5px; color: var(--text-muted);">Set or update the Admin username and password used for desktop Terminal Sign In.</p>
-              </div>
             </div>
-            <button
-              type="button"
-              class="btn btn-primary"
-              :disabled="savingAdminCreds"
-              @click="saveAdminCredentials"
-              style="padding: 8px 16px; display: flex; align-items: center; gap: 6px; white-space: nowrap;"
-            >
-              <Lock :size="14" />
-              <span>{{ savingAdminCreds ? 'Saving...' : 'Save Admin Credentials' }}</span>
-            </button>
+            <div>
+              <h3>Admin Terminal Credentials</h3>
+              <p>Set the username and password used for Admin sign-in on the desktop terminal.</p>
+            </div>
           </div>
-          <div style="display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px;">
-            <div class="input-group" style="margin: 0;">
+          <div class="staff-credentials-fields">
+            <div class="input-group">
               <label>Admin Username *</label>
               <input
                 type="text"
@@ -2793,7 +3104,7 @@ onUnmounted(() => {
                 placeholder="e.g. admin or yourname"
               />
             </div>
-            <div class="input-group" style="margin: 0;">
+            <div class="input-group">
               <label>New Admin Password</label>
               <div style="position: relative;">
                 <input
@@ -2815,7 +3126,7 @@ onUnmounted(() => {
                 </button>
               </div>
             </div>
-            <div class="input-group" style="margin: 0;">
+            <div class="input-group">
               <label>Confirm Password</label>
               <input
                 :type="showAdminCredsPassword ? 'text' : 'password'"
@@ -2826,35 +3137,45 @@ onUnmounted(() => {
               />
             </div>
           </div>
+          <div class="staff-credentials-actions">
+            <span>Leave password fields blank to keep the current password.</span>
+            <button
+              type="button"
+              class="btn btn-primary"
+              :disabled="savingAdminCreds"
+              @click="saveAdminCredentials"
+            >
+              <Lock :size="14" />
+              <span>{{ savingAdminCreds ? 'Saving...' : 'Save Admin Credentials' }}</span>
+            </button>
+          </div>
         </div>
 
-        <div class="table-container staff-directory-container" style="padding: 24px; display: flex; flex-direction: column; gap: 20px;">
-          <div class="table-header staff-directory-header" style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 14px;">
-            <div style="display: flex; align-items: center; gap: 10px; flex-wrap: wrap;">
-              <h3 style="margin: 0; font-size: 16px; font-weight: 700; color: var(--text-primary);">Accounts</h3>
-              <span class="staff-quota-badge">
-                <Users :size="12" />
-                <span>{{ systemUsers.length }} staff account{{ systemUsers.length === 1 ? '' : 's' }}</span>
-              </span>
+        <div class="table-container staff-directory-container">
+          <div class="staff-directory-header">
+            <div class="staff-directory-title">
+              <div>
+                <h3>Staff Accounts</h3>
+                <p>Manage staff access and permissions for this workspace.</p>
+              </div>
             </div>
-            <div class="table-filters" style="display: flex; gap: 12px; align-items: center; flex-wrap: wrap;">
-              <div class="search-input" style="position: relative; min-width: 220px;">
-                <Search :size="14" style="position: absolute; left: 12px; top: 12px; color: var(--text-muted);" />
+            <div class="staff-directory-actions">
+              <label v-if="systemUsers.length > 0" class="staff-search">
+                <Search :size="15" aria-hidden="true" />
                 <input
                   type="text"
                   v-model="userSearchTerm"
                   placeholder="Search staff accounts..."
-                  style="width: 100%; padding: 8px 12px 8px 36px; background: var(--bg-sidebar); border: 1px solid var(--border-color); border-radius: 6px; color: var(--text-primary); font-size: 14px;"
+                  aria-label="Search staff accounts"
                 />
-              </div>
+              </label>
               <button
                 type="button"
                 class="btn btn-primary"
                 @click="openAddUserModal"
-                style="display: flex; align-items: center; gap: 6px; white-space: nowrap; padding: 8px 16px;"
               >
                 <Plus :size="15" />
-                <span>Add User</span>
+                <span>Add Staff Account</span>
               </button>
             </div>
           </div>
@@ -2925,8 +3246,16 @@ onUnmounted(() => {
               </div>
             </div>
 
-            <div v-if="filteredSystemUsers.length === 0" style="padding: 2.5rem; color: var(--text-muted); text-align: center; grid-column: 1 / -1;">
-              No staff members found matching your search.
+            <div v-if="systemUsers.length === 0" class="staff-empty-state">
+              <span class="staff-empty-icon"><Users :size="22" /></span>
+              <h4>No staff accounts yet</h4>
+              <p>Add a cashier or manager account to give your team access to this workspace.</p>
+            </div>
+            <div v-else-if="filteredSystemUsers.length === 0" class="staff-empty-state staff-no-results">
+              <span class="staff-empty-icon"><Search :size="21" /></span>
+              <h4>No matching staff accounts</h4>
+              <p>Try a different name, username, or role.</p>
+              <button type="button" class="staff-clear-search" @click="userSearchTerm = ''">Clear search</button>
             </div>
           </div>
         </div>
@@ -2934,36 +3263,31 @@ onUnmounted(() => {
         <!-- Add User Modal -->
         <Teleport to="body">
           <div v-if="showAddUserModal" class="modal-overlay" style="z-index: 1050;">
-            <div class="modal-content" style="max-width: 580px; max-height: 90vh; display: flex; flex-direction: column;">
+            <div class="modal-content add-staff-modal">
               <div class="modal-header">
                 <h3>Add New Staff Account</h3>
                 <button type="button" @click="showAddUserModal = false" class="close-btn"><X :size="20" /></button>
               </div>
-              <div class="modal-body" style="padding: 20px; overflow-y: auto; flex: 1; display: flex; flex-direction: column; gap: 14px;">
-                <p style="color: var(--text-muted); font-size: 13px; margin: 0;">Provision a new cashier or manager account with credentials and permissions.</p>
+              <div class="modal-body add-staff-modal-body">
+                <p class="add-staff-description">Enter the details below to provision a new user account.</p>
 
-                <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 12px;">
+                <div class="add-staff-fields">
                   <div class="input-group">
-                    <label>Full Name *</label>
-                    <input type="text" v-model="newUser.fullName" placeholder="e.g. Jane Doe" />
-                  </div>
-                  <div class="input-group">
-                    <label>Username *</label>
+                    <label>Username</label>
                     <input type="text" v-model="newUser.username" placeholder="e.g. jane_doe" />
                   </div>
-                </div>
-
-                <div class="input-group full-width">
-                  <label>Role</label>
-                  <CustomSelect v-model="newUser.role" :options="addUserRoleOptions" :fullWidth="true" :dropUp="false" />
+                  <div class="input-group add-staff-role">
+                    <label>Role</label>
+                    <CustomSelect v-model="newUser.role" :options="addUserRoleOptions" :fullWidth="true" :dropUp="false" />
+                  </div>
                 </div>
 
                 <!-- Granular Permissions Section -->
-                <div class="perm-container-card">
+                <div class="perm-container-card add-staff-permissions">
                   <div class="perm-section-header">
                     <div class="perm-section-title-wrap">
                       <h4 class="perm-section-title">Granular Permissions</h4>
-                      <span class="perm-section-subtitle">Select which workspaces and pages this account can access</span>
+                      <span class="perm-section-subtitle">Permissions enabled by your current plan</span>
                     </div>
                   </div>
                   <div class="perm-items-grid">
@@ -2971,7 +3295,6 @@ onUnmounted(() => {
                       v-for="perm in allPermissions"
                       :key="perm.id"
                       class="perm-item-card"
-                      :class="{ 'perm-active': newUser.permissions.includes(perm.id) }"
                     >
                       <input
                         type="checkbox"
@@ -2979,7 +3302,7 @@ onUnmounted(() => {
                         :value="perm.id"
                         class="perm-checkbox"
                       />
-                      <div class="perm-icon-wrap" :class="{ 'text-primary': newUser.permissions.includes(perm.id) }">
+                      <div class="perm-icon-wrap">
                         <component :is="perm.icon" :size="18" />
                       </div>
                       <div class="perm-info-wrap">
@@ -2992,11 +3315,11 @@ onUnmounted(() => {
                   </div>
                 </div>
 
-                <p v-if="addUserError" style="color: #ef4444; font-size: 13px; margin: 0; padding: 8px 12px; background: rgba(239,68,68,0.1); border-radius: 6px; border: 1px solid rgba(239,68,68,0.25);">{{ addUserError }}</p>
+                <p v-if="addUserError" class="add-staff-error" role="alert">{{ addUserError }}</p>
               </div>
-              <div class="modal-footer" style="display: flex; justify-content: flex-end; gap: 10px; padding: 14px 20px; border-top: 1px solid var(--border-subtle); background: var(--bg-card);">
-                <button type="button" class="btn btn-outline" @click="showAddUserModal = false; addUserError = ''" style="padding: 9px 18px;">Cancel</button>
-                <button type="button" class="btn btn-primary" @click="handleAddUser" :disabled="!newUser.username || addUserLoading" style="padding: 9px 20px; display: flex; align-items: center; gap: 6px;">
+              <div class="modal-footer add-staff-modal-footer">
+                <button type="button" class="btn btn-outline" @click="showAddUserModal = false; addUserError = ''">Cancel</button>
+                <button type="button" class="btn btn-primary" @click="handleAddUser" :disabled="!newUser.username || addUserLoading">
                   <Plus :size="15" />
                   <span>{{ addUserLoading ? 'Creating...' : 'Create Account' }}</span>
                 </button>
@@ -3087,7 +3410,7 @@ onUnmounted(() => {
             <div class="version-badges">
               <div class="version-badge">
                 <span class="badge-label">VERSION</span>
-                <span class="badge-value">{{ appVersion }}</span>
+                <span class="badge-value">v{{ appVersion }}</span>
               </div>
               <div class="version-badge">
                 <span class="badge-label">MARKET</span>
@@ -3767,6 +4090,31 @@ onUnmounted(() => {
   margin-top: 2px;
 }
 
+.discount-pin-setting-row {
+  padding-top: 12px;
+  border-top: 1px solid var(--border-subtle);
+}
+
+.discount-pin-setting-input {
+  width: 88px;
+  box-sizing: border-box;
+  padding: 9px 12px;
+  border: 1px solid var(--border-color);
+  border-radius: 8px;
+  background: var(--bg-base);
+  color: var(--text-primary);
+  font-size: 16px;
+  font-weight: 700;
+  letter-spacing: 0.22em;
+  text-align: center;
+  outline: none;
+}
+
+.discount-pin-setting-input:focus {
+  border-color: var(--accent-color);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent-color) 16%, transparent);
+}
+
 .switch {
   position: relative;
   display: inline-block;
@@ -4417,11 +4765,226 @@ input:checked + .slider:before {
 }
 
 /* Staff Directory Grid */
+.staff-credentials-card {
+  display: grid;
+  gap: 12px;
+  margin-bottom: 0;
+  padding: 14px 20px 6px;
+}
+
+.staff-section-heading {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+}
+
+.staff-section-icon {
+  display: grid;
+  width: 36px;
+  height: 36px;
+  flex: 0 0 36px;
+  place-items: center;
+  border: 1px solid color-mix(in srgb, var(--accent-color) 25%, transparent);
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--accent-color) 12%, transparent);
+  color: var(--accent-color);
+}
+
+.staff-section-heading h3,
+.staff-directory-title h3 {
+  margin: 0;
+  color: var(--text-primary);
+  font-size: 15px;
+  font-weight: 700;
+}
+
+.staff-section-heading p,
+.staff-directory-title p {
+  margin: 4px 0 0;
+  color: var(--text-muted);
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.staff-credentials-fields {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.staff-credentials-fields .input-group {
+  min-width: 0;
+}
+
+.staff-credentials-actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding-top: 10px;
+  border-top: 1px solid var(--border-subtle);
+}
+
+.staff-credentials-actions > span {
+  color: var(--text-muted);
+  font-size: 11px;
+}
+
+.staff-credentials-actions .btn {
+  flex: 0 0 auto;
+  align-items: center;
+  gap: 7px;
+}
+
+.staff-directory-container {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  min-height: 250px;
+  padding: 16px 20px;
+}
+
+.staff-credentials-card + .staff-directory-container {
+  padding-top: 8px;
+}
+
+.staff-directory-header {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 16px;
+}
+
+.staff-directory-title,
+.staff-directory-actions {
+  display: flex;
+  align-items: center;
+}
+
+.staff-directory-title {
+  min-width: 0;
+  gap: 12px;
+}
+
+.staff-directory-title h3 {
+  font-size: 16px;
+}
+
+.staff-directory-actions {
+  display: grid;
+  grid-template-columns: minmax(180px, 260px) auto;
+  align-items: center;
+  gap: 10px;
+}
+
+.staff-search {
+  position: relative;
+  display: flex;
+  width: 100%;
+  min-width: 0;
+  align-items: center;
+  color: var(--text-muted);
+}
+
+.staff-search svg {
+  position: absolute;
+  left: 12px;
+  pointer-events: none;
+}
+
+.staff-search input {
+  width: 100%;
+  min-height: 40px;
+  padding: 8px 12px 8px 36px;
+  border: 1px solid var(--border-color);
+  border-radius: 8px;
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  font-size: 13px;
+}
+
+.staff-search input:focus {
+  outline: none;
+  border-color: var(--accent-color);
+}
+
+.staff-directory-actions .btn {
+  min-height: 40px;
+  white-space: nowrap;
+}
+
 .staff-grid {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(280px, 1fr));
-  gap: 20px;
-  margin-top: 16px;
+  align-content: start;
+  gap: 16px;
+  margin-top: 0;
+}
+
+.staff-empty-state {
+  display: flex;
+  grid-column: 1 / -1;
+  min-height: 190px;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+  border: 1px dashed var(--border-color);
+  border-radius: 12px;
+  background: var(--bg-card-subtle);
+  text-align: center;
+}
+
+.staff-empty-icon {
+  display: grid;
+  width: 44px;
+  height: 44px;
+  place-items: center;
+  margin-bottom: 12px;
+  border: 1px solid color-mix(in srgb, var(--accent-color) 25%, transparent);
+  border-radius: 12px;
+  background: color-mix(in srgb, var(--accent-color) 10%, transparent);
+  color: var(--accent-color);
+}
+
+.staff-empty-state h4 {
+  margin: 0;
+  color: var(--text-primary);
+  font-size: 14px;
+  font-weight: 650;
+}
+
+.staff-empty-state p {
+  max-width: 360px;
+  margin: 6px 0 0;
+  color: var(--text-muted);
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.staff-no-results {
+  min-height: 150px;
+}
+
+.staff-clear-search {
+  margin-top: 12px;
+  padding: 6px 10px;
+  border: 1px solid var(--border-color);
+  border-radius: 6px;
+  background: transparent;
+  color: var(--accent-color);
+  cursor: pointer;
+  font-size: 12px;
+}
+
+@container settings-panel (max-width: 760px) {
+  .staff-directory-header {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .staff-directory-actions {
+    grid-template-columns: minmax(0, 1fr) auto;
+  }
 }
 
 .staff-card {
@@ -4541,21 +5104,6 @@ input:checked + .slider:before {
   color: var(--text-muted);
 }
 
-.staff-quota-badge {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  padding: 3px 9px;
-  border-radius: 6px;
-  font-size: 11px;
-  font-weight: 700;
-  color: #38bdf8;
-  background: rgba(56, 189, 248, 0.08);
-  border: 1px solid rgba(56, 189, 248, 0.35);
-  letter-spacing: 0.04em;
-  text-transform: uppercase;
-}
-
 /* Granular Permissions */
 .perm-container-card {
   margin-bottom: 16px;
@@ -4661,6 +5209,155 @@ input:checked + .slider:before {
 .perm-desc {
   font-size: 11.5px;
   color: var(--text-muted);
+}
+
+.modal-content.add-staff-modal {
+  max-width: 600px;
+  min-height: min(656px, calc(100dvh - 32px));
+  max-height: calc(100dvh - 32px);
+}
+
+.add-staff-modal .modal-header {
+  flex: 0 0 auto;
+  padding: 16px 20px;
+}
+
+.modal-body.add-staff-modal-body {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 18px;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 16px 14px 0;
+}
+
+.add-staff-description {
+  margin: 4px 0 2px;
+  color: var(--text-muted);
+  font-size: 13px;
+  text-align: center;
+}
+
+.add-staff-fields {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.add-staff-role :deep(.custom-select-trigger.filter-select) {
+  border: 1px solid color-mix(in srgb, var(--accent-color) 45%, var(--border-color)) !important;
+  border-radius: 6px;
+  background-color: var(--bg-surface) !important;
+  color: var(--accent-color) !important;
+}
+
+.add-staff-permissions {
+  margin: 0;
+  border: 0;
+  border-radius: 0;
+  padding: 8px 0 0;
+  background: transparent;
+}
+
+.add-staff-permissions .perm-section-header {
+  align-items: center;
+  flex-wrap: nowrap;
+  margin-bottom: 24px;
+  border-bottom: 0;
+  padding-bottom: 0;
+}
+
+.add-staff-permissions .perm-section-title-wrap {
+  gap: 4px;
+}
+
+.add-staff-permissions .perm-plan-pill {
+  flex-shrink: 0;
+  border: 1px solid var(--border-color);
+  color: var(--text-secondary);
+  background: transparent;
+}
+
+.add-staff-permissions .perm-items-grid {
+  row-gap: 22px;
+}
+
+.add-staff-permissions .perm-item-card {
+  gap: 12px;
+  border-color: transparent;
+  border-radius: 0;
+  padding: 4px 10px;
+  background: transparent;
+}
+
+.add-staff-permissions .perm-item-card:hover {
+  border-color: transparent;
+  background: transparent;
+}
+
+.add-staff-permissions .perm-checkbox {
+  margin-top: 4px;
+  flex: 0 0 16px;
+  color-scheme: light;
+}
+
+.add-staff-permissions .perm-icon-wrap {
+  width: 24px;
+  height: 24px;
+  border-radius: 0;
+  background: transparent;
+}
+
+.add-staff-error {
+  margin: 0 0 8px;
+  padding: 8px 12px;
+  border: 1px solid rgba(239, 68, 68, 0.25);
+  border-radius: 6px;
+  background: rgba(239, 68, 68, 0.1);
+  color: #ef4444;
+  font-size: 13px;
+}
+
+.modal-footer.add-staff-modal-footer {
+  display: flex;
+  flex: 0 0 auto;
+  justify-content: flex-end;
+  gap: 12px;
+  padding: 0 14px 32px;
+  border-top: 0;
+  background: transparent;
+}
+
+.add-staff-modal-footer .btn {
+  min-height: 44px;
+}
+
+.add-staff-modal-footer .btn-outline {
+  min-width: 80px;
+}
+
+.add-staff-modal-footer .btn-primary {
+  min-width: 170px;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+}
+
+@media (max-width: 520px) {
+  .modal-content.add-staff-modal {
+    min-height: auto;
+  }
+
+  .add-staff-fields,
+  .add-staff-permissions .perm-items-grid {
+    grid-template-columns: 1fr;
+  }
+
+  .add-staff-permissions .perm-section-header {
+    flex-wrap: wrap;
+    margin-bottom: 16px;
+  }
 }
 
 /* Modal Styles */

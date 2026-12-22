@@ -178,6 +178,7 @@ const profitTrendData = computed(() => {
         borderWidth: 2.5,
         fill: true,
         tension: 0.35,
+        cubicInterpolationMode: 'monotone' as const,
         pointRadius: (ctx: any) => (Number(ctx.raw) > 0 ? 3.5 : 0),
         pointHoverRadius: 6,
         pointBackgroundColor: '#a855f7',
@@ -209,6 +210,7 @@ const profitTrendData = computed(() => {
           borderWidth: 2,
           fill: true,
           tension: 0.35,
+          cubicInterpolationMode: 'monotone' as const,
           pointRadius: (ctx: any) => (Number(ctx.raw) > 0 ? 3 : 0),
           pointHoverRadius: 5,
           pointBackgroundColor: accent,
@@ -233,6 +235,7 @@ const profitTrendData = computed(() => {
           borderWidth: 2.5,
           fill: true,
           tension: 0.35,
+          cubicInterpolationMode: 'monotone' as const,
           pointRadius: (ctx: any) => (Number(ctx.raw) > 0 ? 3.5 : 0),
           pointHoverRadius: 6,
           pointBackgroundColor: complement,
@@ -264,6 +267,7 @@ const profitTrendData = computed(() => {
       borderWidth: 2.5,
       fill: true,
       tension: 0.35,
+      cubicInterpolationMode: 'monotone' as const,
       pointRadius: (ctx: any) => (Number(ctx.raw) > 0 ? 3.5 : 0),
       pointHoverRadius: 6,
       pointBackgroundColor: accent,
@@ -289,6 +293,7 @@ const mobileProfitTrendData = computed(() => {
       borderRadius: selectedPeriod.value === 'Daily' ? 4 : 0,
       fill: selectedPeriod.value !== 'Daily',
       tension: selectedPeriod.value === 'Daily' ? 0 : 0.35,
+      cubicInterpolationMode: 'monotone' as const,
       pointRadius: selectedPeriod.value === 'Daily' ? 0 : 3,
       pointHoverRadius: selectedPeriod.value === 'Daily' ? 0 : 6,
     }],
@@ -344,8 +349,9 @@ const mobileChartOptions = computed(() => ({
         font: { size: 10 },
         callback: (value: number | string) => {
           const amount = Number(value)
-          if (amount >= 1000000) return `${amount / 1000000}M`
-          if (amount >= 1000) return `${amount / 1000}k`
+          const abs = Math.abs(amount)
+          if (abs >= 1000000) return `${Number((amount / 1000000).toFixed(1))}M`
+          if (abs >= 1000) return `${Number((amount / 1000).toFixed(0))}k`
           return `${amount}`
         },
       },
@@ -433,8 +439,9 @@ const chartOptions = computed(() => ({
         callback: (value: number | string) => {
           const num = Number(value)
           if (trendMode.value === 'margin') return `${num.toFixed(0)}%`
-          if (num >= 1000000) return `${num / 1000000}M`
-          if (num >= 1000) return `${num / 1000}k`
+          const abs = Math.abs(num)
+          if (abs >= 1000000) return `${Number((num / 1000000).toFixed(1))}M`
+          if (abs >= 1000) return `${Number((num / 1000).toFixed(0))}k`
           return `${num}`
         },
       },
@@ -1234,6 +1241,12 @@ onUnmounted(() => {
   gap: 3px;
 }
 
+[data-theme='light'] .export-dropdown-menu {
+  background-color: #ffffff;
+  border: 1px solid #dbe3ee;
+  box-shadow: 0 18px 40px -8px rgba(15, 23, 42, 0.2), 0 0 0 1px rgba(148, 163, 184, 0.12);
+}
+
 .dropdown-item {
   display: flex;
   align-items: center;
@@ -1263,6 +1276,19 @@ onUnmounted(() => {
   transform: scale(0.98);
 }
 
+[data-theme='light'] .export-dropdown-menu .dropdown-item {
+  color: #1e293b;
+}
+
+[data-theme='light'] .export-dropdown-menu .dropdown-item:hover {
+  background-color: #f1f5f9;
+  color: #0f172a;
+}
+
+[data-theme='light'] .export-dropdown-menu .dropdown-item:active {
+  background-color: #e2e8f0;
+}
+
 .item-icon.csv { color: #22c55e; }
 .item-icon.pdf { color: #a855f7; }
 
@@ -1280,6 +1306,14 @@ onUnmounted(() => {
 .item-desc {
   font-size: 0.7rem;
   color: var(--text-muted);
+}
+
+[data-theme='light'] .export-dropdown-menu .item-title {
+  color: #0f172a;
+}
+
+[data-theme='light'] .export-dropdown-menu .item-desc {
+  color: #64748b;
 }
 
 /* ==========================================================================

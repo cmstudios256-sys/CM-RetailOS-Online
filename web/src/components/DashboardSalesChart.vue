@@ -43,6 +43,7 @@ const cur = computed(() => props.currencySymbol || 'UGX')
 const chartOptions = computed<ChartOptions<'line' | 'bar'>>(() => ({
   responsive: true,
   maintainAspectRatio: false,
+  animation: false,
   layout: {
     padding: {
       top: 6,
@@ -109,8 +110,9 @@ const chartOptions = computed<ChartOptions<'line' | 'bar'>>(() => ({
         callback: (value) => {
           if (typeof value === 'number') {
             if (value === 0) return '0'
-            if (value >= 1000000) return `${value / 1000000}M`
-            if (value >= 1000) return `${value / 1000}k`
+            const abs = Math.abs(value)
+            if (abs >= 1000000) return `${Number((value / 1000000).toFixed(1))}M`
+            if (abs >= 1000) return `${Number((value / 1000).toFixed(0))}k`
             return `${value}`
           }
           return value
@@ -124,6 +126,7 @@ const chartOptions = computed<ChartOptions<'line' | 'bar'>>(() => ({
   elements: {
     line: {
       tension: 0.3,
+      cubicInterpolationMode: 'monotone',
     },
     point: {
       radius: (ctx) => (Number(ctx.raw) > 0 ? (props.isPhone ? 2.5 : 3) : 0),
@@ -146,7 +149,6 @@ const gradientPlugin = {
       const border = String(lineDataset.borderColor || '').toLowerCase()
       const { accent } = getThemeColors()
 
-      // If this dataset represents the sales revenue line/fill, use blue/accent gradient
       const isProfit = border.includes('10b981') || border.includes('16, 185, 129')
       if (isProfit) {
         gradient.addColorStop(0, hexToRgba('#10b981', 0.38))

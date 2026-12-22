@@ -25,13 +25,14 @@ import (
 )
 
 const (
-	sessionCookieName        = "cm_retailos_session"
-	sessionDuration          = 12 * time.Hour
-	maxRequestBytes          = 1 << 20
-	initialMigrationVersion  = 1
-	demoFlagMigrationVersion = 2
-	usernameMigrationVersion = 3
-	shopLogoMigrationVersion = 4
+	sessionCookieName              = "cm_retailos_session"
+	sessionDuration                = 12 * time.Hour
+	maxRequestBytes                = 1 << 20
+	initialMigrationVersion        = 1
+	demoFlagMigrationVersion       = 2
+	usernameMigrationVersion       = 3
+	shopLogoMigrationVersion       = 4
+	removeSeedDataMigrationVersion = 5
 )
 
 //go:embed migrations/001_initial.sql
@@ -45,6 +46,9 @@ var usernameMigration string
 
 //go:embed migrations/004_shop_logo.sql
 var shopLogoMigration string
+
+//go:embed migrations/005_remove_seed_data.sql
+var removeSeedDataMigration string
 
 type Config struct {
 	JWTSecret          []byte
@@ -129,6 +133,7 @@ func New(db *sql.DB, config Config) *Server {
 	s.mux.Handle("PUT /api/v1/settings/logo", s.requireSession(http.HandlerFunc(s.updateSettingsLogo)))
 	s.mux.Handle("GET /api/v1/settings/preferences", s.requireSession(http.HandlerFunc(s.getSettingsPreferences)))
 	s.mux.Handle("PUT /api/v1/settings/preferences", s.requireSession(http.HandlerFunc(s.updateSettingsPreferences)))
+	s.mux.Handle("POST /api/v1/settings/verify-discount-pin", s.requireSession(http.HandlerFunc(s.verifyDiscountPIN)))
 	s.mux.Handle("GET /api/v1/team-members", s.requireSession(http.HandlerFunc(s.listTeamMembers)))
 	s.mux.Handle("POST /api/v1/team-members", s.requireSession(http.HandlerFunc(s.createTeamMember)))
 	s.mux.Handle("PATCH /api/v1/team-members/{id}/status", s.requireSession(http.HandlerFunc(s.updateTeamMemberStatus)))
@@ -292,6 +297,7 @@ func (s *Server) Migrate(ctx context.Context) error {
 		{demoFlagMigrationVersion, "demo-shop", demoFlagMigration},
 		{usernameMigrationVersion, "user-username", usernameMigration},
 		{shopLogoMigrationVersion, "shop-logo", shopLogoMigration},
+		{removeSeedDataMigrationVersion, "remove-seed-data", removeSeedDataMigration},
 	}
 	for _, m := range migrations {
 		var applied bool
@@ -441,7 +447,7 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request) {
 			}
 		} else if input.Email == "cashier" || input.Email == "manager" {
 			var shopID, shopName, currency string
-			sErr := s.db.QueryRowContext(r.Context(), `SELECT id::text, name, currency FROM shops ORDER BY is_demo DESC, created_at ASC LIMIT 1`).Scan(&shopID, &shopName, &currency)
+			sErr := s.db.QueryRowContext(r.Context(), `SELECT id::text, name, currency FROM shops WHERE is_demo = FALSE ORDER BY created_at ASC LIMIT 1`).Scan(&shopID, &shopName, &currency)
 			if sErr == nil {
 				role := input.Email
 				fullName := "Terminal Cashier"

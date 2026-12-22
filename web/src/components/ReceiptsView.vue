@@ -10,11 +10,10 @@ import { downloadCsv, escapeHtml, openPrintDocument, receiptNumber, shortSaleId 
 import { useDelayedSkeleton } from '../utils/useDelayedSkeleton'
 import { useMobileOrTabletBreakpoint, usePhoneBreakpoint, useTabletBreakpoint } from '../utils/breakpoints'
 import {
-  autoConnectSavedBluetoothPrinter,
-  getDefaultBluetoothPrinter,
-  buildEscPosReceipt,
-  sendToBluetoothPrinter,
-} from '../utils/bluetoothPrinter'
+  autoConnectSavedDirectPrinters,
+  getDefaultDirectPrinter,
+  printSaleToDirectPrinter,
+} from '../utils/directPrinter'
 
 type ReceiptSettings = {
   shopName: string
@@ -175,10 +174,10 @@ const onlinePrefs = computed(() => {
 function printSingleReceipt(sale: Sale) {
   const storeTitle = settings.value?.shopName || props.shopName
   const prefs = readOnlinePrefs()
-  const btPrinter = getDefaultBluetoothPrinter()
+  const directPrinter = getDefaultDirectPrinter(isMobileOrTablet.value)
 
-  if (btPrinter) {
-    const bytes = buildEscPosReceipt(sale, {
+  if (directPrinter) {
+    printSaleToDirectPrinter(sale, directPrinter, {
       shopName: storeTitle,
       currency: props.currency,
       phone: prefs.receiptsSettings?.showPhone !== false ? settings.value?.phone : undefined,
@@ -186,19 +185,9 @@ function printSingleReceipt(sale: Sale) {
       headerText: prefs.receiptsSettings?.headerText ?? settings.value?.receiptHeader,
       footerText: prefs.receiptsSettings?.footerText ?? settings.value?.receiptFooter,
       showCashier: prefs.receiptsSettings?.showCashier !== false,
-      paperWidth: btPrinter.paperWidth || '58mm',
-    })
-    const copies = Math.max(1, Math.min(5, prefs.receiptsSettings?.printCopies || 1))
-    const runPrint = async () => {
-      for (let i = 0; i < copies; i++) {
-        await sendToBluetoothPrinter(btPrinter, bytes)
-        if (i < copies - 1) {
-          await new Promise(resolve => setTimeout(resolve, 400))
-        }
-      }
-    }
-    runPrint().catch(err => {
-      error.value = err instanceof Error ? err.message : 'Bluetooth printer error.'
+      copies: prefs.receiptsSettings?.printCopies || 1,
+    }).catch(err => {
+      error.value = err instanceof Error ? err.message : 'Thermal printer error.'
       if (isMobileOrTablet.value) {
         receiptToShare.value = sale
       }
@@ -310,7 +299,7 @@ function handlePrefsUpdated() {
 onMounted(() => {
   mobileTouch.value = isTouchDevice()
   void load()
-  void autoConnectSavedBluetoothPrinter().catch(() => {})
+  void autoConnectSavedDirectPrinters().catch(() => {})
   window.addEventListener('online-prefs-updated', handlePrefsUpdated)
 })
 

@@ -228,7 +228,7 @@ export function clearSignedInUserLocalData(): void {
 
 export function readStaffPermissions(userId: string, role: string): string[] {
   const normalizedRole = role.toLowerCase()
-  if (normalizedRole === 'owner' || normalizedRole === 'manager' || normalizedRole === 'administrator') {
+  if (normalizedRole === 'owner' || normalizedRole === 'administrator') {
     return ['page_pos', 'page_inventory', 'page_bi', 'page_sales_history', 'page_audit', 'page_settings']
   }
   try {

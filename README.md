@@ -28,7 +28,7 @@ cp .env.example .env
 docker compose up --build
 ```
 
-Open `http://localhost:8080`. The demo guest workspace is available without real credentials or personal data.
+Open `http://localhost:8080`. Guest workspaces start empty and can be used without connecting a Google account.
 
 For local development:
 
@@ -38,20 +38,6 @@ cd web && npm install && npm run dev
 ```
 
 The API listens on `127.0.0.1:8080` and Vite serves the frontend on port 5180 by default.
-
-### Rich Demo Shop seed
-
-The guest Demo Shop is seeded in browser `localStorage` automatically with 218 realistic products and 2,000 deterministic sales. This refresh happens only when the demo seed schema changes, so normal guest activity is not reset on startup.
-
-For local PostgreSQL, run the API server once so migrations create the `shops.is_demo` flag, mark exactly one row as the Demo Shop (name `Demo Shop`, currency `UGX`, `is_demo = true`), then execute:
-
-```powershell
-cd api
-$env:DATABASE_URL="postgres://retailos:retailos@localhost:5432/retailos?sslmode=disable"
-.\seed-demo.ps1 -DemoShopId "<DEMO_SHOP_UUID>"
-```
-
-The seeder is transaction-based, deterministic, and idempotent: it refuses unless the target row is explicitly marked demo, then resets only that shop before inserting 218 products, 10 categories, and 2,000 sales. Demo seeding is intentionally manual rather than automatic at API startup; automatic startup mutations would make database behavior surprising and could accidentally affect deployments.
 
 ## Google sign-in
 
@@ -97,6 +83,10 @@ The root `render.yaml` defines a free preview deployment of the combined PWA/API
 `DATABASE_URL` is intentionally not synced from the Render database resource. Set it in the Render Dashboard to the PostgreSQL connection string for the database you want the API to use, and keep the value private.
 
 This Blueprint is for preview only. Render's free web service can sleep when idle, and its free PostgreSQL database expires after 30 days. Do not store real business data in this preview. The preview starts without Google sign-in; configure production OAuth only after choosing persistent paid hosting and confirming the app URL. For Google OAuth, use that URL as the authorized JavaScript origin and set its `/api/v1/auth/google/callback` path as the authorized redirect URI.
+
+## Production rollout gate
+
+Do not promote the preview Blueprint to client production. Use persistent paid application and PostgreSQL plans with managed backups, set `APP_ENV=production` and `COOKIE_SECURE=true`, and configure a unique secret `JWT_SECRET`, production Google OAuth credentials, and SMTP settings for email signup and password recovery. Set the production `DATABASE_URL` from the hosting provider's private connection string. Before the first release, back up the target database, review pending migrations, test signup/sign-in and checkout using a staging tenant, and verify restore procedures. The Render Blueprint above remains a preview configuration and is intentionally not a production deployment.
 
 ## Verification
 

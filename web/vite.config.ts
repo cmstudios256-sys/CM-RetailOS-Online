@@ -3,6 +3,8 @@ import vue from '@vitejs/plugin-vue'
 import fs from 'fs'
 import path from 'path'
 
+const appVersion = (JSON.parse(fs.readFileSync(path.resolve(__dirname, 'package.json'), 'utf8')) as { version: string }).version
+
 function stampServiceWorkerVersion() {
   return {
     name: 'stamp-service-worker-version',
@@ -34,11 +36,18 @@ function stampServiceWorkerVersion() {
 }
 
 export default defineConfig({
-  plugins: [vue(), stampServiceWorkerVersion()],
-  resolve: {
-    alias: {
-      '@lucide/vue': path.resolve(__dirname, 'node_modules/@lucide/vue/dist/cjs/lucide-vue.js'),
+  plugins: [
+    vue(),
+    {
+      name: 'stamp-app-version-in-html',
+      transformIndexHtml(html) {
+        return html.replaceAll('__APP_VERSION__', appVersion)
+      },
     },
+    stampServiceWorkerVersion(),
+  ],
+  define: {
+    __APP_VERSION__: JSON.stringify(appVersion),
   },
   build: {
     rollupOptions: {

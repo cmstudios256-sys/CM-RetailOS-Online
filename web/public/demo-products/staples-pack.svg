@@ -1,0 +1,29 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 480 480" role="img" aria-labelledby="title desc">
+  <title id="title">Staples refill pack</title>
+  <desc id="desc">A blue stationery package with a strip of silver staples.</desc>
+  <defs>
+    <linearGradient id="bg" x2="0" y2="1"><stop stop-color="#f8fafc"/><stop offset="1" stop-color="#cbd5e1"/></linearGradient>
+    <linearGradient id="pack" x2="1" y2="1"><stop stop-color="#0284c7"/><stop offset="1" stop-color="#1e3a8a"/></linearGradient>
+    <linearGradient id="metal" x2="1" y2="0"><stop stop-color="#64748b"/><stop offset=".45" stop-color="#f8fafc"/><stop offset="1" stop-color="#94a3b8"/></linearGradient>
+    <filter id="shadow" x="-30%" y="-30%" width="160%" height="170%"><feDropShadow dx="0" dy="12" stdDeviation="12" flood-color="#0f172a" flood-opacity=".28"/></filter>
+  </defs>
+  <rect width="480" height="480" rx="28" fill="url(#bg)"/>
+  <circle cx="380" cy="88" r="45" fill="#38bdf8" opacity=".18"/>
+  <ellipse cx="244" cy="410" rx="144" ry="22" fill="#334155" opacity=".2"/>
+  <g filter="url(#shadow)" transform="rotate(-5 240 235)">
+    <path d="M132 73 326 73 355 99 355 385 132 385Z" fill="url(#pack)" stroke="#0f172a" stroke-width="4"/>
+    <path d="M326 73 355 99 355 385 326 362Z" fill="#172554"/>
+    <path d="M132 73 326 73 355 99 160 99Z" fill="#38bdf8"/>
+    <rect x="151" y="111" width="157" height="43" rx="8" fill="#0f172a" opacity=".88"/>
+    <text x="229" y="140" text-anchor="middle" fill="#f8fafc" font-family="Arial,sans-serif" font-weight="800" font-size="24" letter-spacing="1">STAPLES</text>
+    <text x="229" y="180" text-anchor="middle" fill="#bae6fd" font-family="Arial,sans-serif" font-weight="700" font-size="16">STANDARD REFILL PACK</text>
+    <rect x="153" y="197" width="177" height="132" rx="12" fill="#e2e8f0" stroke="#0f172a" stroke-width="3"/>
+    <rect x="166" y="210" width="151" height="105" rx="9" fill="#f8fafc"/>
+    <g fill="none" stroke="url(#metal)" stroke-width="6" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M180 228v25h26v-25M216 228v25h26v-25M252 228v25h26v-25M288 228v25h17v-25"/>
+      <path d="M180 270v25h26v-25M216 270v25h26v-25M252 270v25h26v-25M288 270v25h17v-25"/>
+    </g>
+    <rect x="159" y="342" width="169" height="27" rx="13" fill="#fbbf24"/>
+    <text x="243" y="361" text-anchor="middle" fill="#172554" font-family="Arial,sans-serif" font-weight="800" font-size="15">26/6 · 1,000 PCS</text>
+  </g>
+</svg>

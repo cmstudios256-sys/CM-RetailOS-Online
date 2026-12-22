@@ -654,7 +654,8 @@ func TestListProductsScopesQueryToAuthenticatedShop(t *testing.T) {
 		WithArgs(shopID, "").
 		WillReturnRows(sqlmock.NewRows([]string{
 			"id", "sku", "name", "category", "barcode", "unit", "selling_price", "cost_price", "quantity", "min_stock", "image",
-		}).AddRow(4, "RICE-4", "Rice", "Grocery", "", "kg", "5000.00", "4000.00", "8.000", "2.000", ""))
+		}).AddRow(4, "RICE-4", "Rice", "Grocery", "", "kg", "5000.00", "4000.00", "8.000", "2.000", "").
+			AddRow(5, "SUGAR-5", "Sugar 1kg", "Groceries", "", "pack", "4500.00", "3240.00", "20.000", "5.000", ""))
 
 	request := httptest.NewRequest(http.MethodGet, "/api/v1/products", nil)
 	request.AddCookie(testSessionCookie(t, config, shopID, "user-a", "owner"))
@@ -670,8 +671,11 @@ func TestListProductsScopesQueryToAuthenticatedShop(t *testing.T) {
 	if err := json.Unmarshal(response.Body.Bytes(), &payload); err != nil {
 		t.Fatalf("decode product response: %v", err)
 	}
-	if len(payload.Products) != 1 || payload.Products[0].Name != "Rice" {
+	if len(payload.Products) != 2 || payload.Products[0].Name != "Rice" || payload.Products[0].Image != "" {
 		t.Fatalf("unexpected product response: %+v", payload.Products)
+	}
+	if payload.Products[1].Name != "Sugar 1kg" || payload.Products[1].Image != "" {
+		t.Fatalf("unexpected second product response: %+v", payload.Products[1])
 	}
 	if err := mock.ExpectationsWereMet(); err != nil {
 		t.Fatalf("SQL shop-scope expectations: %v", err)
@@ -843,6 +847,9 @@ func TestCheckoutRejectsDiscountForCashier(t *testing.T) {
 	config := Config{JWTSecret: []byte("01234567890123456789012345678901")}
 	server := New(db, config)
 	expectActiveSession(mock, shopID, userID)
+	mock.ExpectQuery(`SELECT COALESCE\(preferences#>>'\{applicationSettings,requirePinForDiscounts\}', 'false'\) = 'true',\s+COALESCE\(preferences#>>'\{applicationSettings,discountPin\}', ''\)\s+FROM shops WHERE id = \$1`).
+		WithArgs(shopID).
+		WillReturnRows(sqlmock.NewRows([]string{"required", "configured_pin"}).AddRow(true, "1234"))
 
 	request := httptest.NewRequest(http.MethodPost, "/api/v1/sales/checkout",
 		strings.NewReader(`{"customerName":"","paymentMethod":"cash","discount":5,"items":[{"productId":1,"quantity":1}]}`))
@@ -851,8 +858,8 @@ func TestCheckoutRejectsDiscountForCashier(t *testing.T) {
 	response := httptest.NewRecorder()
 	server.Handler().ServeHTTP(response, request)
 
-	if response.Code != http.StatusForbidden || !strings.Contains(response.Body.String(), "discount_not_allowed") {
-		t.Fatalf("response = %d %s, want discount permission denial", response.Code, response.Body.String())
+	if response.Code != http.StatusForbidden || !strings.Contains(response.Body.String(), "discount_pin_required") {
+		t.Fatalf("response = %d %s, want missing supervisor PIN denial", response.Code, response.Body.String())
 	}
 	if err := mock.ExpectationsWereMet(); err != nil {
 		t.Fatalf("cashier discount expectations: %v", err)

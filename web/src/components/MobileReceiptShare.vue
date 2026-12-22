@@ -3,12 +3,13 @@ import { computed, ref, watch } from 'vue'
 import { MessageCircle, Share2, X, Printer, Bluetooth } from '@lucide/vue'
 import { formatDate, formatMoney, formatQuantity, formatTime, readOnlinePrefs, type Sale } from '../api'
 import { escapeHtml, openPrintDocument, receiptNumber } from '../utils/reporting'
+import { isWebBluetoothSupported } from '../utils/bluetoothPrinter'
 import {
-  getDefaultBluetoothPrinter,
-  buildEscPosReceipt,
-  isWebBluetoothSupported,
-  sendToBluetoothPrinter,
-} from '../utils/bluetoothPrinter'
+  getDefaultDirectPrinter,
+  isWebSerialSupported,
+  isWebUsbSupported,
+  printSaleToDirectPrinter,
+} from '../utils/directPrinter'
 
 const props = defineProps<{
   sale: Sale | null
@@ -105,7 +106,16 @@ watch(() => props.sale, () => {
   error.value = ''
 })
 
-const canUseBluetoothPrint = computed(() => isWebBluetoothSupported())
+const canUseDirectPrint = computed(() =>
+  isWebBluetoothSupported() || isWebUsbSupported() || isWebSerialSupported(),
+)
+const directPrinterLabel = computed(() => {
+  const printer = getDefaultDirectPrinter(true)
+  if (!printer) return 'Print (Bluetooth / USB Thermal)'
+  if (printer.connectionType === 'usb') return 'Print (USB Thermal)'
+  if (printer.connectionType === 'serial') return 'Print (USB Serial Thermal)'
+  return 'Print (Bluetooth Thermal)'
+})
 
 function printWithSystemSheet() {
   if (!props.sale) return
@@ -155,32 +165,30 @@ function printWithSystemSheet() {
   )
 }
 
-async function printWithBluetooth() {
+async function printWithDirectThermal() {
   if (!props.sale) return
   error.value = ''
-  const printer = getDefaultBluetoothPrinter()
+  const printer = getDefaultDirectPrinter(true)
   if (!printer) {
-    error.value = 'No Bluetooth thermal printer configured. Connect your 58mm/80mm printer in More > Settings > Receipt & Printing.'
+    error.value = 'No thermal printer configured. Connect your Bluetooth or USB 58mm/80mm printer in More > Settings > Receipt & Printing.'
     return
   }
   isPrintingBt.value = true
   try {
     const prefs = readOnlinePrefs()
-    const paperWidth = ((printer.paperWidth || prefs.receiptsSettings?.paperWidth || '58mm') === '80mm' ? '80mm' : '58mm') as '58mm' | '80mm'
-    const bytes = buildEscPosReceipt(props.sale, {
+    await printSaleToDirectPrinter(props.sale, printer, {
       shopName: props.shopName,
       currency: props.currency,
-      paperWidth,
       showCashier: prefs.receiptsSettings?.showCashier !== false,
       headerText: prefs.receiptsSettings?.headerText ?? '',
       footerText: prefs.receiptsSettings?.footerText || 'Thank you for shopping with us!',
+      copies: prefs.receiptsSettings?.printCopies || 1,
     })
-    await sendToBluetoothPrinter(printer, bytes)
     window.setTimeout(() => {
       emit('close')
     }, 1500)
   } catch (err: any) {
-    error.value = err.message || 'Failed to print to Bluetooth printer.'
+    error.value = err?.message || 'Failed to print to thermal printer.'
   } finally {
     isPrintingBt.value = false
   }
@@ -252,14 +260,14 @@ async function shareWithDevice() {
       </p>
       <p v-if="error" class="mobile-share-error" role="alert">{{ error }}</p>
       <button
-        v-if="canUseBluetoothPrint"
+        v-if="canUseDirectPrint"
         type="button"
         class="mobile-share-bluetooth"
         :disabled="isPrintingBt"
-        @click="printWithBluetooth"
+        @click="printWithDirectThermal"
       >
         <Printer :size="18" />
-        {{ isPrintingBt ? 'Printing via Bluetooth...' : 'Print (Bluetooth Thermal)' }}
+        {{ isPrintingBt ? 'Printing...' : directPrinterLabel }}
       </button>
       <button
         type="button"
@@ -456,6 +464,10 @@ async function shareWithDevice() {
   color: #ffffff;
   box-shadow: none !important;
   transition: all 0.15s ease-out;
+}
+
+.mobile-share-bluetooth + .mobile-share-bluetooth {
+  margin-top: 8px;
 }
 
 .mobile-share-bluetooth:hover:not(:disabled) {

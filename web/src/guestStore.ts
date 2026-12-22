@@ -21,7 +21,7 @@ export type GuestSettings = {
 }
 
 export type GuestBundle = {
-  schemaVersion: 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10
+  schemaVersion: 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11 | 12 | 13
   guestDeviceId: string
   idempotencyKey: string
   products: Product[]
@@ -42,15 +42,87 @@ type GuestMember = {
 }
 
 type GuestState = GuestBundle & {
-  demoData: boolean
+  demoData?: boolean
+  seedPurgeVersion?: number
+  onlineSeedVersion?: number
   members: GuestMember[]
   auditLogs: { id: string; user: string; action: string; details: string; level: string; timestamp: string }[]
 }
 
+const SEED_PURGE_VERSION = 3
 const DEVICE_KEY = 'cm_retailos_guest_device_v1'
 const STORE_KEY = 'cm_retailos_guest_data_v2'
 const OLD_STORE_KEY = 'cm_retailos_guest_data_v1'
 const LOCAL_PREFS_KEY = 'cm_retailos_online_settings_prefs_v1'
+const AUTH_USER_KEY = 'cm_retailos_auth_user_v1'
+const SWR_CACHE_PREFIX = 'cm_retailos_swr_v1:'
+
+const LEGACY_DEMO_PRODUCTS = new Map([
+  ['FTW-SNK-001', 'Classic Red Sneakers'],
+  ['FTW-CNV-002', 'White Canvas Low-Tops'],
+  ['FTW-OXF-003', 'Leather Oxford Dress Shoes'],
+  ['ELC-HDP-004', 'Studio Wireless Headphones'],
+  ['ELC-CAM-005', 'Instant Film Camera'],
+  ['ELC-SPK-006', 'Bluetooth Speaker Mini'],
+  ['ELC-EAR-007', 'True Wireless Earbuds'],
+  ['ELC-CBL-008', 'USB-C Fast Charging Cable'],
+  ['ELC-ADP-009', '20W USB-C Power Adapter'],
+  ['ELC-PWR-010', '20000mAh Power Bank'],
+  ['ACC-BTL-011', 'Everyday Water Bottle'],
+  ['ACC-WCH-012', 'Minimalist Wristwatch'],
+  ['ACC-SUN-013', 'Polarized Sunglasses'],
+  ['ACC-BPK-014', 'Classic Canvas Backpack'],
+  ['ACC-WLT-015', 'Genuine Leather Bi-fold Wallet'],
+  ['GRO-COF-016', 'Medium Roast Coffee Beans 500g'],
+  ['GRO-SUG-017', 'Pure Granulated Sugar 1kg'],
+  ['GRO-RIC-018', 'Premium Long Grain Rice 2kg'],
+  ['GRO-OIL-019', 'Pure Vegetable Cooking Oil 1L'],
+  ['GRO-MAZ-020', 'Fortified Maize Flour 2kg'],
+  ['GRO-BRD-021', 'Sliced Whole Wheat Bread 800g'],
+  ['GRO-EGG-022', 'Fresh Farm Egg Tray (30 pcs)'],
+  ['GRO-MLK-023', 'Full Cream Milk Powder 400g'],
+  ['GRO-SLT-024', 'Iodized Table Salt 1kg'],
+  ['GRO-TEA-025', 'Organic Black Tea Leaves 250g'],
+  ['GRO-TOM-026', 'Tomato Puree & Paste 400g'],
+  ['GRO-BEN-027', 'Dry Red Haricot Beans 1kg'],
+  ['GRO-GNT-028', 'Roasted Groundnuts 500g'],
+  ['GRO-HNY-029', 'Pure Blossom Honey 500g'],
+  ['GRO-OAT-030', 'Rolled Oats Cereal 1kg'],
+  ['BEV-WTR-031', 'Sparkling Mineral Water 500ml'],
+  ['BEV-COL-032', 'Cola Carbonated Soft Drink 500ml'],
+  ['BEV-ORN-033', 'Orange Citrus Soda 500ml'],
+  ['BEV-PSN-034', 'Fresh Passion Fruit Juice 1L'],
+  ['BEV-MNG-035', 'Mango Nectar Juice 500ml'],
+  ['BEV-ENG-036', 'Premium Energy Drink 400ml'],
+  ['BEV-MLK-037', 'Fresh Pasteurized Milk 500ml'],
+  ['BEV-YGH-038', 'Strawberry Drinking Yoghurt 500ml'],
+  ['SNK-POT-039', 'Salted Potato Crisps 120g'],
+  ['SNK-CHK-040', 'Cheddar Cheese Crackers 150g'],
+  ['SNK-CHB-041', 'Dark Chocolate Bar 100g'],
+  ['SNK-CKI-042', 'Butter Shortbread Cookies 200g'],
+  ['SNK-POP-043', 'Sweet Caramel Popcorn 100g'],
+  ['PER-TPS-044', 'Herbal Toothpaste 100ml'],
+  ['PER-TBR-045', 'Soft Bristle Toothbrush 2-Pack'],
+  ['PER-SOP-046', 'Antibacterial Body Soap 150g'],
+  ['PER-LTN-047', 'Nourishing Cocoa Body Lotion 400ml'],
+  ['HOU-DET-048', 'Bio Laundry Detergent Powder 1kg'],
+  ['HOU-DSH-049', 'Lemon Antibacterial Dish Soap 500ml'],
+  ['HOU-FLR-050', 'Multi-Surface Floor Cleaner 1L'],
+])
+const LEGACY_DEMO_SALE_PATTERN = /^SALE-0(?:0[1-9]|[1-4]\d|50)$/
+function clearLocalSwrCache(): void {
+  if (typeof localStorage === 'undefined') return
+  try {
+    const keys: string[] = []
+    for (let i = 0; i < localStorage.length; i++) {
+      const key = localStorage.key(i)
+      if (key && key.startsWith(SWR_CACHE_PREFIX)) keys.push(key)
+    }
+    for (const key of keys) localStorage.removeItem(key)
+  } catch {
+    // ignore storage errors
+  }
+}
 
 function readExistingPreferences(): Record<string, unknown> {
   const raw = localStorage.getItem(LOCAL_PREFS_KEY)
@@ -73,6 +145,123 @@ function uuid(): string {
   }).join('')
 }
 
+function bytesToHex(bytes: Uint8Array): string {
+  return [...bytes].map(byte => byte.toString(16).padStart(2, '0')).join('')
+}
+
+function pureSha256Hex(input: string): string {
+  const bytes = new TextEncoder().encode(input)
+  const k = [
+    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+  ]
+  const h = [
+    0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+    0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+  ]
+  const bitLen = bytes.length * 8
+  const paddedLen = Math.ceil((bytes.length + 9) / 64) * 64
+  const padded = new Uint8Array(paddedLen)
+  padded.set(bytes)
+  padded[bytes.length] = 0x80
+  const view = new DataView(padded.buffer)
+  view.setUint32(paddedLen - 8, Math.floor(bitLen / 0x100000000), false)
+  view.setUint32(paddedLen - 4, bitLen >>> 0, false)
+  const w = new Uint32Array(64)
+  const rotr = (value: number, shift: number) => (value >>> shift) | (value << (32 - shift))
+  for (let offset = 0; offset < paddedLen; offset += 64) {
+    for (let i = 0; i < 16; i++) w[i] = view.getUint32(offset + i * 4, false)
+    for (let i = 16; i < 64; i++) {
+      const s0 = rotr(w[i - 15], 7) ^ rotr(w[i - 15], 18) ^ (w[i - 15] >>> 3)
+      const s1 = rotr(w[i - 2], 17) ^ rotr(w[i - 2], 19) ^ (w[i - 2] >>> 10)
+      w[i] = (w[i - 16] + s0 + w[i - 7] + s1) >>> 0
+    }
+    let [a, b, c, d, e, f, g, hh] = h
+    for (let i = 0; i < 64; i++) {
+      const S1 = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25)
+      const ch = (e & f) ^ (~e & g)
+      const temp1 = (hh + S1 + ch + k[i] + w[i]) >>> 0
+      const S0 = rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22)
+      const maj = (a & b) ^ (a & c) ^ (b & c)
+      const temp2 = (S0 + maj) >>> 0
+      hh = g
+      g = f
+      f = e
+      e = (d + temp1) >>> 0
+      d = c
+      c = b
+      b = a
+      a = (temp1 + temp2) >>> 0
+    }
+    h[0] = (h[0] + a) >>> 0
+    h[1] = (h[1] + b) >>> 0
+    h[2] = (h[2] + c) >>> 0
+    h[3] = (h[3] + d) >>> 0
+    h[4] = (h[4] + e) >>> 0
+    h[5] = (h[5] + f) >>> 0
+    h[6] = (h[6] + g) >>> 0
+    h[7] = (h[7] + hh) >>> 0
+  }
+  return h.map(value => value.toString(16).padStart(8, '0')).join('')
+}
+
+async function sha256Hex(input: string): Promise<string> {
+  if (typeof crypto !== 'undefined' && crypto.subtle && typeof crypto.subtle.digest === 'function') {
+    const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(input))
+    return bytesToHex(new Uint8Array(digest))
+  }
+  return pureSha256Hex(input)
+}
+
+function constantTimeEqual(a: string, b: string): boolean {
+  if (a.length !== b.length) return false
+  let diff = 0
+  for (let i = 0; i < a.length; i++) {
+    diff |= a.charCodeAt(i) ^ b.charCodeAt(i)
+  }
+  return diff === 0
+}
+
+async function hashLocalPassword(password: string): Promise<string> {
+  const saltBytes = crypto.getRandomValues(new Uint8Array(16))
+  const saltHex = bytesToHex(saltBytes)
+  const digestHex = await sha256Hex(`${saltHex}:${password}`)
+  return `sha256$${saltHex}$${digestHex}`
+}
+
+async function verifyLocalPassword(password: string, storedHash: string): Promise<boolean> {
+  const parts = storedHash.split('$')
+  if (parts.length !== 3 || parts[0] !== 'sha256' || !parts[1] || !parts[2]) return false
+  const digestHex = await sha256Hex(`${parts[1]}:${password}`)
+  return constantTimeEqual(digestHex, parts[2])
+}
+
+function readLocalAuthUser(): { id?: string; shopId?: string; fullName?: string; role?: string } | null {
+  if (typeof localStorage === 'undefined') return null
+  try {
+    const raw = localStorage.getItem(AUTH_USER_KEY)
+    if (!raw) return null
+    const parsed = JSON.parse(raw) as { id?: string; shopId?: string; fullName?: string; role?: string }
+    return parsed && typeof parsed === 'object' ? parsed : null
+  } catch {
+    return null
+  }
+}
+
+function currentLocalActorName(state: GuestState): string {
+  const authUser = readLocalAuthUser()
+  if (authUser?.shopId === 'guest-device' && typeof authUser.fullName === 'string' && authUser.fullName.trim()) {
+    return authUser.fullName.trim()
+  }
+  return String(state.settings.preferences?.ownerName || 'Shop Owner')
+}
+
 export function getGuestDeviceId(): string {
   let deviceId = localStorage.getItem(DEVICE_KEY)
   if (!deviceId) {
@@ -82,1235 +271,14 @@ export function getGuestDeviceId(): string {
   return deviceId
 }
 
-function generateEan13(index: number): string {
-  const base = `640000${String(index).padStart(6, '0')}`
-  let sum = 0
-  for (let i = 0; i < 12; i++) {
-    sum += Number(base[i]) * (i % 2 === 0 ? 1 : 3)
-  }
-  const checksum = (10 - (sum % 10)) % 10
-  return `${base}${checksum}`
-}
-
-export function createDemoProducts(): Product[] {
-  const items: Array<{
-    name: string
-    category: string
-    unit: string
-    sellingPrice: number
-    costPrice: number
-    quantity: number
-    minStock: number
-    sku: string
-    image?: string
-  }> = [
-    // 1-3: Footwear
-    {
-      name: 'Classic Red Sneakers',
-      category: 'Footwear',
-      unit: 'pair',
-      sellingPrice: 125000,
-      costPrice: 85000,
-      quantity: 18,
-      minStock: 5,
-      sku: 'FTW-SNK-001',
-      image: 'https://images.unsplash.com/photo-1542291026-7eec264c27ff?w=400&auto=format&fit=crop&q=80',
-    },
-    {
-      name: 'White Canvas Low-Tops',
-      category: 'Footwear',
-      unit: 'pair',
-      sellingPrice: 85000,
-      costPrice: 55000,
-      quantity: 12,
-      minStock: 4,
-      sku: 'FTW-CNV-002',
-      image: 'https://images.unsplash.com/photo-1525966222134-fcfa99b8ae77?w=400&auto=format&fit=crop&q=80',
-    },
-    {
-      name: 'Leather Oxford Dress Shoes',
-      category: 'Footwear',
-      unit: 'pair',
-      sellingPrice: 180000,
-      costPrice: 120000,
-      quantity: 8,
-      minStock: 3,
-      sku: 'FTW-OXF-003',
-      image: 'https://images.unsplash.com/photo-1614252235316-8c857d38b5f4?w=400&auto=format&fit=crop&q=80',
-    },
-
-    // 4-10: Electronics
-    {
-      name: 'Studio Wireless Headphones',
-      category: 'Electronics',
-      unit: 'pcs',
-      sellingPrice: 185000,
-      costPrice: 120000,
-      quantity: 7,
-      minStock: 3,
-      sku: 'ELC-HDP-004',
-      image: 'https://images.unsplash.com/photo-1505740420928-5e560c06d30e?w=400&auto=format&fit=crop&q=80',
-    },
-    {
-      name: 'Instant Film Camera',
-      category: 'Electronics',
-      unit: 'pcs',
-      sellingPrice: 320000,
-      costPrice: 230000,
-      quantity: 5,
-      minStock: 2,
-      sku: 'ELC-CAM-005',
-      image: 'https://images.unsplash.com/photo-1526170375885-4d8ecf77b99f?w=400&auto=format&fit=crop&q=80',
-    },
-    {
-      name: 'Bluetooth Speaker Mini',
-      category: 'Electronics',
-      unit: 'pcs',
-      sellingPrice: 75000,
-      costPrice: 48000,
-      quantity: 14,
-      minStock: 4,
-      sku: 'ELC-SPK-006',
-      image: 'https://images.unsplash.com/photo-1608043152269-423dbba4e7e1?w=400&auto=format&fit=crop&q=80',
-    },
-    {
-      name: 'True Wireless Earbuds',
-      category: 'Electronics',
-      unit: 'pcs',
-      sellingPrice: 95000,
-      costPrice: 60000,
-      quantity: 16,
-      minStock: 4,
-      sku: 'ELC-EAR-007',
-      image: 'https://images.unsplash.com/photo-1590658268037-6bf12165a8df?w=400&auto=format&fit=crop&q=80',
-    },
-    {
-      name: 'USB-C Fast Charging Cable',
-      category: 'Electronics',
-      unit: 'pcs',
-      sellingPrice: 15000,
-      costPrice: 7500,
-      quantity: 45,
-      minStock: 10,
-      sku: 'ELC-CBL-008',
-      image: 'https://images.unsplash.com/photo-1544716278-ca5e3f4abd8c?w=400&auto=format&fit=crop&q=80',
-    },
-    {
-      name: '20W USB-C Power Adapter',
-      category: 'Electronics',
-      unit: 'pcs',
-      sellingPrice: 35000,
-      costPrice: 20000,
-      quantity: 22,
-      minStock: 5,
-      sku: 'ELC-ADP-009',
-      image: 'https://images.unsplash.com/photo-1583863788434-e58a36330cf0?w=400&auto=format&fit=crop&q=80',
-    },
-    {
-      name: '20000mAh Power Bank',
-      category: 'Electronics',
-      unit: 'pcs',
-      sellingPrice: 85000,
-      costPrice: 55000,
-      quantity: 11,
-      minStock: 3,
-      sku: 'ELC-PWR-010',
-      image: 'https://images.unsplash.com/photo-1621259182978-fbf93132d53d?w=400&auto=format&fit=crop&q=80',
-    },
-
-    // 11-15: Accessories
-    {
-      name: 'Everyday Water Bottle',
-      category: 'Accessories',
-      unit: 'pcs',
-      sellingPrice: 28000,
-      costPrice: 16000,
-      quantity: 24,
-      minStock: 8,
-      sku: 'ACC-BTL-011',
-      image: 'https://images.unsplash.com/photo-1602143407151-7111542de6e8?w=400&auto=format&fit=crop&q=80',
-    },
-    {
-      name: 'Minimalist Wristwatch',
-      category: 'Accessories',
-      unit: 'pcs',
-      sellingPrice: 95000,
-      costPrice: 62000,
-      quantity: 2,
-      minStock: 5,
-      sku: 'ACC-WCH-012',
-      image: 'https://images.unsplash.com/photo-1523275335684-37898b6baf30?w=400&auto=format&fit=crop&q=80',
-    },
-    {
-      name: 'Polarized Sunglasses',
-      category: 'Accessories',
-      unit: 'pcs',
-      sellingPrice: 45000,
-      costPrice: 26000,
-      quantity: 15,
-      minStock: 5,
-      sku: 'ACC-SUN-013',
-      image: 'https://images.unsplash.com/photo-1572635196237-14b3f281503f?w=400&auto=format&fit=crop&q=80',
-    },
-    {
-      name: 'Classic Canvas Backpack',
-      category: 'Accessories',
-      unit: 'pcs',
-      sellingPrice: 75000,
-      costPrice: 48000,
-      quantity: 10,
-      minStock: 3,
-      sku: 'ACC-BPK-014',
-      image: 'https://images.unsplash.com/photo-1553062407-98eeb64c6a62?w=400&auto=format&fit=crop&q=80',
-    },
-    {
-      name: 'Genuine Leather Bi-fold Wallet',
-      category: 'Accessories',
-      unit: 'pcs',
-      sellingPrice: 55000,
-      costPrice: 32000,
-      quantity: 14,
-      minStock: 4,
-      sku: 'ACC-WLT-015',
-      image: 'https://images.unsplash.com/photo-1627123424574-724758594e93?w=400&auto=format&fit=crop&q=80',
-    },
-
-    // 16-30: Groceries
-    {
-      name: 'Medium Roast Coffee Beans 500g',
-      category: 'Groceries',
-      unit: 'pack',
-      sellingPrice: 42000,
-      costPrice: 26000,
-      quantity: 9,
-      minStock: 3,
-      sku: 'GRO-COF-016',
-      image: 'https://images.unsplash.com/photo-1559056199-641a0ac8b55e?w=400&auto=format&fit=crop&q=80',
-    },
-    {
-      name: 'Pure Granulated Sugar 1kg',
-      category: 'Groceries',
-      unit: 'pack',
-      sellingPrice: 4500,
-      costPrice: 3200,
-      quantity: 65,
-      minStock: 15,
-      sku: 'GRO-SUG-017',
-      image: 'https://images.unsplash.com/photo-1581441363689-1f3c3c414635?w=400&auto=format&fit=crop&q=80',
-    },
-    {
-      name: 'Premium Long Grain Rice 2kg',
-      category: 'Groceries',
-      unit: 'pack',
-      sellingPrice: 8500,
-      costPrice: 6000,
-      quantity: 42,
-      minStock: 10,
-      sku: 'GRO-RIC-018',
-      image: 'https://images.unsplash.com/photo-1586201375761-83865001e31c?w=400&auto=format&fit=crop&q=80',
-    },
-    {
-      name: 'Pure Vegetable Cooking Oil 1L',
-      category: 'Groceries',
-      unit: 'bottle',
-      sellingPrice: 11500,
-      costPrice: 7800,
-      quantity: 30,
-      minStock: 8,
-      sku: 'GRO-OIL-019',
-      image: 'https://images.unsplash.com/photo-1474979266404-7eaacbcd87c5?w=400&auto=format&fit=crop&q=80',
-    },
-    {
-      name: 'Fortified Maize Flour 2kg',
-      category: 'Groceries',
-      unit: 'pack',
-      sellingPrice: 4800,
-      costPrice: 3400,
-      quantity: 50,
-      minStock: 12,
-      sku: 'GRO-MAZ-020',
-      image: 'https://images.unsplash.com/photo-1509440159596-0249088772ff?w=400&auto=format&fit=crop&q=80',
-    },
-    {
-      name: 'Sliced Whole Wheat Bread 800g',
-      category: 'Groceries',
-      unit: 'loaf',
-      sellingPrice: 4200,
-      costPrice: 2700,
-      quantity: 25,
-      minStock: 6,
-      sku: 'GRO-BRD-021',
-      image: 'https://images.unsplash.com/photo-1528732263440-4dd1a18a4cc2?w=400&auto=format&fit=crop&q=80',
-    },
-    {
-      name: 'Fresh Farm Egg Tray (30 pcs)',
-      category: 'Groceries',
-      unit: 'tray',
-      sellingPrice: 13500,
-      costPrice: 9500,
-      quantity: 18,
-      minStock: 5,
-      sku: 'GRO-EGG-022',
-      image: 'https://images.unsplash.com/photo-1516448620398-c5f44bf9f441?w=400&auto=format&fit=crop&q=80',
-    },
-    {
-      name: 'Full Cream Milk Powder 400g',
-      category: 'Groceries',
-      unit: 'tin',
-      sellingPrice: 14500,
-      costPrice: 10500,
-      quantity: 20,
-      minStock: 5,
-      sku: 'GRO-MLK-023',
-      image: 'https://images.unsplash.com/photo-1550583724-b2692b85b150?w=400&auto=format&fit=crop&q=80',
-    },
-    {
-      name: 'Iodized Table Salt 1kg',
-      category: 'Groceries',
-      unit: 'pack',
-      sellingPrice: 2800,
-      costPrice: 2000,
-      quantity: 80,
-      minStock: 20,
-      sku: 'GRO-SLT-024',
-      image: 'https://images.unsplash.com/photo-1518110925495-5fe2fda0442c?w=400&auto=format&fit=crop&q=80',
-    },
-    {
-      name: 'Organic Black Tea Leaves 250g',
-      category: 'Groceries',
-      unit: 'pack',
-      sellingPrice: 4500,
-      costPrice: 2900,
-      quantity: 34,
-      minStock: 8,
-      sku: 'GRO-TEA-025',
-      image: 'https://images.unsplash.com/photo-1576092768241-dec231879fc3?w=400&auto=format&fit=crop&q=80',
-    },
-    {
-      name: 'Tomato Puree & Paste 400g',
-      category: 'Groceries',
-      unit: 'can',
-      sellingPrice: 3500,
-      costPrice: 2100,
-      quantity: 38,
-      minStock: 10,
-      sku: 'GRO-TOM-026',
-      image: 'https://images.unsplash.com/photo-1592924357228-91a4daadcfea?w=400&auto=format&fit=crop&q=80',
-    },
-    {
-      name: 'Dry Red Haricot Beans 1kg',
-      category: 'Groceries',
-      unit: 'pack',
-      sellingPrice: 5200,
-      costPrice: 3400,
-      quantity: 40,
-      minStock: 10,
-      sku: 'GRO-BEN-027',
-      image: 'https://images.unsplash.com/photo-1551462147-ff29053bfc14?w=400&auto=format&fit=crop&q=80',
-    },
-    {
-      name: 'Roasted Groundnuts 500g',
-      category: 'Groceries',
-      unit: 'pack',
-      sellingPrice: 7500,
-      costPrice: 4500,
-      quantity: 28,
-      minStock: 6,
-      sku: 'GRO-GNT-028',
-      image: 'https://images.unsplash.com/photo-1567894340315-735d7c361db0?w=400&auto=format&fit=crop&q=80',
-    },
-    {
-      name: 'Pure Blossom Honey 500g',
-      category: 'Groceries',
-      unit: 'jar',
-      sellingPrice: 16000,
-      costPrice: 10000,
-      quantity: 15,
-      minStock: 4,
-      sku: 'GRO-HNY-029',
-      image: 'https://images.unsplash.com/photo-1587049352846-4a222e784d38?w=400&auto=format&fit=crop&q=80',
-    },
-    {
-      name: 'Rolled Oats Cereal 1kg',
-      category: 'Groceries',
-      unit: 'pack',
-      sellingPrice: 14000,
-      costPrice: 9000,
-      quantity: 19,
-      minStock: 5,
-      sku: 'GRO-OAT-030',
-      image: 'https://images.unsplash.com/photo-1586201375761-83865001e31c?w=400&auto=format&fit=crop&q=80',
-    },
-
-    // 31-38: Beverages
-    {
-      name: 'Sparkling Mineral Water 500ml',
-      category: 'Beverages',
-      unit: 'bottle',
-      sellingPrice: 1500,
-      costPrice: 900,
-      quantity: 96,
-      minStock: 24,
-      sku: 'BEV-WTR-031',
-      image: 'https://images.unsplash.com/photo-1527661591475-527312dd65f5?w=400&auto=format&fit=crop&q=80',
-    },
-    {
-      name: 'Cola Carbonated Soft Drink 500ml',
-      category: 'Beverages',
-      unit: 'bottle',
-      sellingPrice: 1500,
-      costPrice: 950,
-      quantity: 72,
-      minStock: 20,
-      sku: 'BEV-COL-032',
-      image: 'https://images.unsplash.com/photo-1622483767028-3f66f32aef97?w=400&auto=format&fit=crop&q=80',
-    },
-    {
-      name: 'Orange Citrus Soda 500ml',
-      category: 'Beverages',
-      unit: 'bottle',
-      sellingPrice: 1500,
-      costPrice: 950,
-      quantity: 60,
-      minStock: 20,
-      sku: 'BEV-ORN-033',
-      image: 'https://images.unsplash.com/photo-1625772299848-391b6a87d7b3?w=400&auto=format&fit=crop&q=80',
-    },
-    {
-      name: 'Fresh Passion Fruit Juice 1L',
-      category: 'Beverages',
-      unit: 'carton',
-      sellingPrice: 6500,
-      costPrice: 4000,
-      quantity: 22,
-      minStock: 6,
-      sku: 'BEV-PSN-034',
-      image: 'https://images.unsplash.com/photo-1613478223719-2ab802602423?w=400&auto=format&fit=crop&q=80',
-    },
-    {
-      name: 'Mango Nectar Juice 500ml',
-      category: 'Beverages',
-      unit: 'bottle',
-      sellingPrice: 3500,
-      costPrice: 2100,
-      quantity: 35,
-      minStock: 10,
-      sku: 'BEV-MNG-035',
-      image: 'https://images.unsplash.com/photo-1546173159-315724a31696?w=400&auto=format&fit=crop&q=80',
-    },
-    {
-      name: 'Premium Energy Drink 400ml',
-      category: 'Beverages',
-      unit: 'can',
-      sellingPrice: 4000,
-      costPrice: 2600,
-      quantity: 45,
-      minStock: 12,
-      sku: 'BEV-ENG-036',
-      image: 'https://images.unsplash.com/photo-1622543925917-763c34d1a86e?w=400&auto=format&fit=crop&q=80',
-    },
-    {
-      name: 'Fresh Pasteurized Milk 500ml',
-      category: 'Beverages',
-      unit: 'pack',
-      sellingPrice: 2200,
-      costPrice: 1400,
-      quantity: 30,
-      minStock: 8,
-      sku: 'BEV-MLK-037',
-      image: 'https://images.unsplash.com/photo-1563636619-e9143da7973b?w=400&auto=format&fit=crop&q=80',
-    },
-    {
-      name: 'Strawberry Drinking Yoghurt 500ml',
-      category: 'Beverages',
-      unit: 'bottle',
-      sellingPrice: 3800,
-      costPrice: 2400,
-      quantity: 24,
-      minStock: 6,
-      sku: 'BEV-YGH-038',
-      image: 'https://images.unsplash.com/photo-1601004890684-d8cbf643f5f2?w=400&auto=format&fit=crop&q=80',
-    },
-
-    // 39-43: Snacks
-    {
-      name: 'Salted Potato Crisps 120g',
-      category: 'Snacks',
-      unit: 'pack',
-      sellingPrice: 3500,
-      costPrice: 1800,
-      quantity: 40,
-      minStock: 10,
-      sku: 'SNK-POT-039',
-      image: 'https://images.unsplash.com/photo-1566478989037-eec170784d0b?w=400&auto=format&fit=crop&q=80',
-    },
-    {
-      name: 'Cheddar Cheese Crackers 150g',
-      category: 'Snacks',
-      unit: 'pack',
-      sellingPrice: 4500,
-      costPrice: 2300,
-      quantity: 32,
-      minStock: 8,
-      sku: 'SNK-CHK-040',
-      image: 'https://images.unsplash.com/photo-1590080875515-8a3a8dc5735e?w=400&auto=format&fit=crop&q=80',
-    },
-    {
-      name: 'Dark Chocolate Bar 100g',
-      category: 'Snacks',
-      unit: 'piece',
-      sellingPrice: 5500,
-      costPrice: 3000,
-      quantity: 28,
-      minStock: 6,
-      sku: 'SNK-CHB-041',
-      image: 'https://images.unsplash.com/photo-1548907040-4baa42d10919?w=400&auto=format&fit=crop&q=80',
-    },
-    {
-      name: 'Butter Shortbread Cookies 200g',
-      category: 'Snacks',
-      unit: 'pack',
-      sellingPrice: 6000,
-      costPrice: 3200,
-      quantity: 25,
-      minStock: 6,
-      sku: 'SNK-CKI-042',
-      image: 'https://images.unsplash.com/photo-1558961363-fa8fdf82db35?w=400&auto=format&fit=crop&q=80',
-    },
-    {
-      name: 'Sweet Caramel Popcorn 100g',
-      category: 'Snacks',
-      unit: 'pack',
-      sellingPrice: 2500,
-      costPrice: 1200,
-      quantity: 45,
-      minStock: 12,
-      sku: 'SNK-POP-043',
-      image: 'https://images.unsplash.com/photo-1578849278619-e73505e9610f?w=400&auto=format&fit=crop&q=80',
-    },
-
-    // 44-47: Personal Care
-    {
-      name: 'Herbal Toothpaste 100ml',
-      category: 'Personal Care',
-      unit: 'tube',
-      sellingPrice: 5500,
-      costPrice: 3400,
-      quantity: 35,
-      minStock: 8,
-      sku: 'PER-TPS-044',
-      image: 'https://images.unsplash.com/photo-1584308666744-24d5c474f2ae?w=400&auto=format&fit=crop&q=80',
-    },
-    {
-      name: 'Soft Bristle Toothbrush 2-Pack',
-      category: 'Personal Care',
-      unit: 'pack',
-      sellingPrice: 4500,
-      costPrice: 2200,
-      quantity: 40,
-      minStock: 10,
-      sku: 'PER-TBR-045',
-      image: 'https://images.unsplash.com/photo-1584308666744-24d5c474f2ae?w=400&auto=format&fit=crop&q=80',
-    },
-    {
-      name: 'Antibacterial Body Soap 150g',
-      category: 'Personal Care',
-      unit: 'piece',
-      sellingPrice: 3500,
-      costPrice: 1900,
-      quantity: 55,
-      minStock: 15,
-      sku: 'PER-SOP-046',
-      image: 'https://images.unsplash.com/photo-1600857544200-b2f666a9a2ec?w=400&auto=format&fit=crop&q=80',
-    },
-    {
-      name: 'Nourishing Cocoa Body Lotion 400ml',
-      category: 'Personal Care',
-      unit: 'bottle',
-      sellingPrice: 13500,
-      costPrice: 8500,
-      quantity: 18,
-      minStock: 5,
-      sku: 'PER-LTN-047',
-      image: 'https://images.unsplash.com/photo-1556228720-195a672e8a03?w=400&auto=format&fit=crop&q=80',
-    },
-
-    // 48-50: Household
-    {
-      name: 'Bio Laundry Detergent Powder 1kg',
-      category: 'Household',
-      unit: 'pack',
-      sellingPrice: 9500,
-      costPrice: 6200,
-      quantity: 26,
-      minStock: 6,
-      sku: 'HOU-DET-048',
-      image: 'https://images.unsplash.com/photo-1610557892470-55d9e80c0bce?w=400&auto=format&fit=crop&q=80',
-    },
-    {
-      name: 'Lemon Antibacterial Dish Soap 500ml',
-      category: 'Household',
-      unit: 'bottle',
-      sellingPrice: 4500,
-      costPrice: 2600,
-      quantity: 34,
-      minStock: 8,
-      sku: 'HOU-DSH-049',
-      image: 'https://images.unsplash.com/photo-1585670149967-b4f4da88cc9f?w=400&auto=format&fit=crop&q=80',
-    },
-    {
-      name: 'Multi-Surface Floor Cleaner 1L',
-      category: 'Household',
-      unit: 'bottle',
-      sellingPrice: 12000,
-      costPrice: 7500,
-      quantity: 20,
-      minStock: 5,
-      sku: 'HOU-FLR-050',
-      image: 'https://images.unsplash.com/photo-1584813470613-5b1c1cad3d69?w=400&auto=format&fit=crop&q=80',
-    },
-  ]
-
-  return items.map((item, index) => ({
-    id: index + 1,
-    sku: item.sku,
-    name: item.name,
-    category: item.category,
-    barcode: generateEan13(index + 1),
-    unit: item.unit,
-    sellingPrice: item.sellingPrice,
-    costPrice: item.costPrice,
-    quantity: item.quantity,
-    minStock: item.minStock,
-    image: item.image,
-    active: true,
-  }))
-}
-
-export function createDemoSales(products: Product[]): Sale[] {
-  const prodMap = new Map(products.map(p => [p.id, p]))
-  const now = new Date()
-
-  const getTime = (daysAgo: number, hour: number, minute: number): string => {
-    const d = new Date(now)
-    d.setDate(d.getDate() - daysAgo)
-    d.setHours(hour, minute, 0, 0)
-    return d.toISOString()
-  }
-
-  const rawSales: Array<{
-    id: string
-    customer: string
-    payment: 'cash' | 'mobile_money' | 'card'
-    completedAt: string
-    discount?: number
-    items: Array<{ productId: number; quantity: number }>
-  }> = [
-    // Today's Sales (12 sales)
-    {
-      id: 'SALE-001',
-      customer: 'Sarah Kigozi',
-      payment: 'mobile_money',
-      completedAt: getTime(0, 8, 15),
-      items: [
-        { productId: 26, quantity: 2 }, // Whole Wheat Bread
-        { productId: 31, quantity: 1 }, // Premium Ground Coffee
-      ],
-    },
-    {
-      id: 'SALE-002',
-      customer: 'David Mukasa',
-      payment: 'cash',
-      completedAt: getTime(0, 8, 45),
-      items: [
-        { productId: 4, quantity: 1 }, // Studio Wireless Headphones
-        { productId: 8, quantity: 2 }, // USB-C Charging Cable
-      ],
-    },
-    {
-      id: 'SALE-003',
-      customer: 'Amina Nalubega',
-      payment: 'mobile_money',
-      completedAt: getTime(0, 9, 20),
-      items: [
-        { productId: 22, quantity: 1 }, // Basmati Rice 5kg
-        { productId: 25, quantity: 1 }, // Sunflower Cooking Oil
-        { productId: 41, quantity: 3 }, // Antibacterial Body Soap
-      ],
-    },
-    {
-      id: 'SALE-004',
-      customer: 'Brian Okello',
-      payment: 'cash',
-      completedAt: getTime(0, 10, 10),
-      items: [
-        { productId: 1, quantity: 1 },  // Classic Red Sneakers
-        { productId: 11, quantity: 1 }, // Everyday Water Bottle
-      ],
-    },
-    {
-      id: 'SALE-005',
-      customer: 'Grace Tumusiime',
-      payment: 'card',
-      completedAt: getTime(0, 11, 0),
-      discount: 5000,
-      items: [
-        { productId: 12, quantity: 1 }, // Minimalist Wristwatch
-        { productId: 13, quantity: 1 }, // Polarized Sunglasses
-      ],
-    },
-    {
-      id: 'SALE-006',
-      customer: 'Patrick Waiswa',
-      payment: 'mobile_money',
-      completedAt: getTime(0, 12, 15),
-      items: [
-        { productId: 10, quantity: 1 }, // 20000mAh Power Bank
-        { productId: 6, quantity: 1 },  // Bluetooth Speaker Mini
-      ],
-    },
-    {
-      id: 'SALE-007',
-      customer: 'Ritah Atuhaire',
-      payment: 'cash',
-      completedAt: getTime(0, 13, 30),
-      items: [
-        { productId: 14, quantity: 1 }, // Classic Canvas Backpack
-        { productId: 38, quantity: 2 }, // Dark Chocolate Bar
-      ],
-    },
-    {
-      id: 'SALE-008',
-      customer: 'Walk-in Customer',
-      payment: 'cash',
-      completedAt: getTime(0, 14, 10),
-      items: [
-        { productId: 6, quantity: 1 }, // Bluetooth Speaker Mini
-        { productId: 9, quantity: 1 }, // 20W Power Adapter
-      ],
-    },
-    {
-      id: 'SALE-009',
-      customer: 'Fatuma Kemigisha',
-      payment: 'mobile_money',
-      completedAt: getTime(0, 15, 25),
-      items: [
-        { productId: 18, quantity: 2 }, // Premium Long Grain Rice
-        { productId: 21, quantity: 1 }, // Pure Vegetable Cooking Oil 1L
-        { productId: 17, quantity: 3 }, // Pure Granulated Sugar 1kg
-      ],
-    },
-    {
-      id: 'SALE-010',
-      customer: 'Christine Nabatanzi',
-      payment: 'card',
-      completedAt: getTime(0, 16, 40),
-      items: [
-        { productId: 2, quantity: 1 },  // White Canvas Low-Tops
-        { productId: 15, quantity: 1 }, // Genuine Leather Wallet
-      ],
-    },
-    {
-      id: 'SALE-011',
-      customer: 'Moses Kato',
-      payment: 'cash',
-      completedAt: getTime(0, 17, 50),
-      items: [
-        { productId: 33, quantity: 3 }, // Cola Soda 500ml
-        { productId: 27, quantity: 2 }, // Salted Potato Crisps
-      ],
-    },
-    {
-      id: 'SALE-012',
-      customer: 'Doreen Namutebi',
-      payment: 'mobile_money',
-      completedAt: getTime(0, 18, 30),
-      items: [
-        { productId: 7, quantity: 1 }, // True Wireless Earbuds
-        { productId: 8, quantity: 1 }, // USB-C Charging Cable
-      ],
-    },
-
-    // Yesterday's Sales (10 sales)
-    {
-      id: 'SALE-013',
-      customer: 'Isaac Mugisha',
-      payment: 'cash',
-      completedAt: getTime(1, 8, 30),
-      items: [
-        { productId: 4, quantity: 1 },  // Studio Wireless Headphones
-        { productId: 13, quantity: 2 }, // Polarized Sunglasses
-      ],
-    },
-    {
-      id: 'SALE-014',
-      customer: 'Hellen Kyomugisha',
-      payment: 'mobile_money',
-      completedAt: getTime(1, 9, 45),
-      items: [
-        { productId: 1, quantity: 1 },  // Classic Red Sneakers
-        { productId: 14, quantity: 1 }, // Classic Canvas Backpack
-        { productId: 11, quantity: 1 }, // Everyday Water Bottle
-      ],
-    },
-    {
-      id: 'SALE-015',
-      customer: 'Robert Asiimwe',
-      payment: 'card',
-      completedAt: getTime(1, 10, 50),
-      items: [
-        { productId: 22, quantity: 2 }, // Basmati Rice 5kg
-        { productId: 21, quantity: 2 }, // Pure Vegetable Cooking Oil 1L
-        { productId: 16, quantity: 1 }, // Coffee Beans 500g
-      ],
-    },
-    {
-      id: 'SALE-016',
-      customer: 'Agnes Mbabazi',
-      payment: 'cash',
-      completedAt: getTime(1, 11, 40),
-      items: [
-        { productId: 11, quantity: 2 }, // Everyday Water Bottle
-        { productId: 38, quantity: 4 }, // Dark Chocolate Bar
-      ],
-    },
-    {
-      id: 'SALE-017',
-      customer: 'Joseph Ssempijja',
-      payment: 'mobile_money',
-      completedAt: getTime(1, 12, 35),
-      items: [
-        { productId: 3, quantity: 1 },  // Leather Oxford Dress Shoes
-        { productId: 15, quantity: 1 }, // Genuine Leather Wallet
-      ],
-    },
-    {
-      id: 'SALE-018',
-      customer: 'Florence Namaganda',
-      payment: 'cash',
-      completedAt: getTime(1, 14, 15),
-      items: [
-        { productId: 48, quantity: 2 }, // Laundry Detergent Powder
-        { productId: 49, quantity: 3 }, // Antibacterial Dish Soap
-        { productId: 50, quantity: 1 }, // Multi-Surface Floor Cleaner
-      ],
-    },
-    {
-      id: 'SALE-019',
-      customer: 'John Bosco',
-      payment: 'cash',
-      completedAt: getTime(1, 15, 20),
-      items: [
-        { productId: 34, quantity: 4 }, // Lemon-Lime Soda
-        { productId: 28, quantity: 2 }, // Roasted Salted Peanuts
-      ],
-    },
-    {
-      id: 'SALE-020',
-      customer: 'Prossy Nanteza',
-      payment: 'mobile_money',
-      completedAt: getTime(1, 16, 45),
-      discount: 4000,
-      items: [
-        { productId: 43, quantity: 1 }, // Body Lotion 400ml
-        { productId: 44, quantity: 2 }, // Roll-On Deodorant
-      ],
-    },
-    {
-      id: 'SALE-021',
-      customer: 'Charles Lwanga',
-      payment: 'card',
-      completedAt: getTime(1, 17, 30),
-      items: [
-        { productId: 5, quantity: 1 }, // Instant Film Camera
-      ],
-    },
-    {
-      id: 'SALE-022',
-      customer: 'Stella Namubiru',
-      payment: 'cash',
-      completedAt: getTime(1, 18, 15),
-      items: [
-        { productId: 19, quantity: 2 }, // Fortified Maize Flour 2kg
-        { productId: 20, quantity: 2 }, // Refined Table Salt 1kg
-        { productId: 23, quantity: 1 }, // Organic Brown Beans 1kg
-      ],
-    },
-
-    // 2 Days Ago (6 sales)
-    {
-      id: 'SALE-023',
-      customer: 'Geoffrey Otim',
-      payment: 'mobile_money',
-      completedAt: getTime(2, 9, 10),
-      items: [
-        { productId: 10, quantity: 1 }, // Power Bank
-        { productId: 8, quantity: 2 },  // USB-C Cable
-      ],
-    },
-    {
-      id: 'SALE-024',
-      customer: 'Brenda Akello',
-      payment: 'cash',
-      completedAt: getTime(2, 11, 25),
-      items: [
-        { productId: 24, quantity: 2 }, // Full Cream Milk Powder
-        { productId: 17, quantity: 3 }, // Granulated Sugar 1kg
-      ],
-    },
-    {
-      id: 'SALE-025',
-      customer: 'Emmanuel Kaggwa',
-      payment: 'card',
-      completedAt: getTime(2, 13, 40),
-      items: [
-        { productId: 6, quantity: 2 }, // Bluetooth Speaker Mini
-        { productId: 9, quantity: 1 }, // 20W Power Adapter
-      ],
-    },
-    {
-      id: 'SALE-026',
-      customer: 'Juliet Nabirye',
-      payment: 'mobile_money',
-      completedAt: getTime(2, 15, 0),
-      items: [
-        { productId: 42, quantity: 3 }, // Herbal Fluoride Toothpaste
-        { productId: 41, quantity: 4 }, // Antibacterial Body Soap
-      ],
-    },
-    {
-      id: 'SALE-027',
-      customer: 'Ronald Kigozi',
-      payment: 'cash',
-      completedAt: getTime(2, 16, 50),
-      items: [
-        { productId: 29, quantity: 3 }, // Butter Shortbread Biscuits
-        { productId: 32, quantity: 2 }, // Chocolate Chip Cookies
-      ],
-    },
-    {
-      id: 'SALE-028',
-      customer: 'Beatrice Alupo',
-      payment: 'cash',
-      completedAt: getTime(2, 18, 10),
-      items: [
-        { productId: 36, quantity: 6 }, // Natural Mineral Water 500ml
-        { productId: 35, quantity: 2 }, // Energy Drink Can 400ml
-      ],
-    },
-
-    // 3 Days Ago (5 sales)
-    {
-      id: 'SALE-029',
-      customer: 'Denis Mugerwa',
-      payment: 'mobile_money',
-      completedAt: getTime(3, 10, 0),
-      items: [
-        { productId: 2, quantity: 1 },  // White Canvas Low-Tops
-        { productId: 13, quantity: 1 }, // Polarized Sunglasses
-      ],
-    },
-    {
-      id: 'SALE-030',
-      customer: 'Sandra Nakato',
-      payment: 'cash',
-      completedAt: getTime(3, 11, 45),
-      items: [
-        { productId: 18, quantity: 1 }, // Long Grain Rice 2kg
-        { productId: 25, quantity: 2 }, // Sunflower Cooking Oil
-      ],
-    },
-    {
-      id: 'SALE-031',
-      customer: 'Gerald Katende',
-      payment: 'card',
-      completedAt: getTime(3, 14, 20),
-      discount: 10000,
-      items: [
-        { productId: 3, quantity: 1 }, // Leather Oxford Shoes
-      ],
-    },
-    {
-      id: 'SALE-032',
-      customer: 'Mariam Nabukenya',
-      payment: 'mobile_money',
-      completedAt: getTime(3, 15, 55),
-      items: [
-        { productId: 45, quantity: 4 }, // Pocket Hand Sanitizer
-        { productId: 46, quantity: 3 }, // Facial Tissues
-      ],
-    },
-    {
-      id: 'SALE-033',
-      customer: 'Ivan Wasswa',
-      payment: 'cash',
-      completedAt: getTime(3, 17, 30),
-      items: [
-        { productId: 30, quantity: 4 }, // Sweet Buttered Popcorn
-        { productId: 33, quantity: 2 }, // Cola Soda 500ml
-      ],
-    },
-
-    // 4 Days Ago (4 sales)
-    {
-      id: 'SALE-034',
-      customer: 'Lillian Namagembe',
-      payment: 'cash',
-      completedAt: getTime(4, 9, 30),
-      items: [
-        { productId: 48, quantity: 1 }, // Laundry Detergent
-        { productId: 50, quantity: 2 }, // Floor Cleaner 1L
-      ],
-    },
-    {
-      id: 'SALE-035',
-      customer: 'Samson Byaruhanga',
-      payment: 'mobile_money',
-      completedAt: getTime(4, 12, 15),
-      items: [
-        { productId: 7, quantity: 1 },  // Wireless Earbuds
-        { productId: 10, quantity: 1 }, // Power Bank
-      ],
-    },
-    {
-      id: 'SALE-036',
-      customer: 'Harriet Nakabugo',
-      payment: 'cash',
-      completedAt: getTime(4, 14, 40),
-      items: [
-        { productId: 26, quantity: 3 }, // Whole Wheat Bread
-        { productId: 27, quantity: 2 }, // Salted Potato Crisps
-      ],
-    },
-    {
-      id: 'SALE-037',
-      customer: 'Timothy Musoke',
-      payment: 'card',
-      completedAt: getTime(4, 16, 20),
-      items: [
-        { productId: 14, quantity: 1 }, // Classic Canvas Backpack
-        { productId: 11, quantity: 1 }, // Everyday Water Bottle
-      ],
-    },
-
-    // 5 Days Ago (4 sales)
-    {
-      id: 'SALE-038',
-      customer: 'Diana Kobusinge',
-      payment: 'mobile_money',
-      completedAt: getTime(5, 10, 15),
-      items: [
-        { productId: 43, quantity: 1 }, // Body Lotion 400ml
-        { productId: 47, quantity: 2 }, // Pure Petroleum Jelly 250g
-      ],
-    },
-    {
-      id: 'SALE-039',
-      customer: 'Fred Sekitoleko',
-      payment: 'cash',
-      completedAt: getTime(5, 11, 50),
-      items: [
-        { productId: 17, quantity: 5 }, // Granulated Sugar 1kg
-        { productId: 19, quantity: 3 }, // Maize Flour 2kg
-      ],
-    },
-    {
-      id: 'SALE-040',
-      customer: 'Winnie Nassolo',
-      payment: 'cash',
-      completedAt: getTime(5, 15, 10),
-      items: [
-        { productId: 39, quantity: 2 }, // Tropical Fruit Juice
-        { productId: 40, quantity: 1 }, // Instant Ginger Tea
-      ],
-    },
-    {
-      id: 'SALE-041',
-      customer: 'Arthur Kiwanuka',
-      payment: 'mobile_money',
-      completedAt: getTime(5, 17, 45),
-      items: [
-        { productId: 8, quantity: 3 }, // USB-C Cables
-        { productId: 9, quantity: 1 }, // 20W Power Adapter
-      ],
-    },
-
-    // 6 Days Ago (3 sales)
-    {
-      id: 'SALE-042',
-      customer: 'Mercy Ainembabazi',
-      payment: 'card',
-      completedAt: getTime(6, 11, 0),
-      items: [
-        { productId: 12, quantity: 1 }, // Minimalist Wristwatch
-      ],
-    },
-    {
-      id: 'SALE-043',
-      customer: 'Martin Lubega',
-      payment: 'cash',
-      completedAt: getTime(6, 13, 30),
-      items: [
-        { productId: 21, quantity: 2 }, // Cooking Oil 1L
-        { productId: 22, quantity: 1 }, // Basmati Rice 5kg
-      ],
-    },
-    {
-      id: 'SALE-044',
-      customer: 'Patricia Nakayiza',
-      payment: 'mobile_money',
-      completedAt: getTime(6, 16, 15),
-      items: [
-        { productId: 41, quantity: 5 }, // Antibacterial Body Soap
-        { productId: 42, quantity: 2 }, // Fluoride Toothpaste
-      ],
-    },
-
-    // 1-2 Weeks Ago (3 sales)
-    {
-      id: 'SALE-045',
-      customer: 'Victor Tumwine',
-      payment: 'cash',
-      completedAt: getTime(9, 12, 0),
-      items: [
-        { productId: 4, quantity: 1 }, // Wireless Headphones
-        { productId: 6, quantity: 1 }, // Bluetooth Speaker Mini
-      ],
-    },
-    {
-      id: 'SALE-046',
-      customer: 'Rebecca Namubiru',
-      payment: 'mobile_money',
-      completedAt: getTime(11, 14, 20),
-      items: [
-        { productId: 1, quantity: 1 }, // Classic Red Sneakers
-      ],
-    },
-    {
-      id: 'SALE-047',
-      customer: 'Daniel Kato',
-      payment: 'card',
-      completedAt: getTime(13, 16, 40),
-      items: [
-        { productId: 5, quantity: 1 },  // Instant Camera
-        { productId: 10, quantity: 1 }, // Power Bank
-      ],
-    },
-
-    // 3-4 Weeks Ago (3 sales)
-    {
-      id: 'SALE-048',
-      customer: 'Judith Nansubuga',
-      payment: 'cash',
-      completedAt: getTime(18, 11, 30),
-      items: [
-        { productId: 14, quantity: 2 }, // Canvas Backpack
-      ],
-    },
-    {
-      id: 'SALE-049',
-      customer: 'Herbert Wandera',
-      payment: 'mobile_money',
-      completedAt: getTime(22, 15, 10),
-      items: [
-        { productId: 22, quantity: 2 }, // Basmati Rice
-        { productId: 24, quantity: 2 }, // Milk Powder
-      ],
-    },
-    {
-      id: 'SALE-050',
-      customer: 'Evelyn Birungi',
-      payment: 'cash',
-      completedAt: getTime(27, 13, 45),
-      items: [
-        { productId: 2, quantity: 1 },  // Canvas Low-Tops
-        { productId: 15, quantity: 1 }, // Leather Wallet
-      ],
-    },
-  ]
-
-  return rawSales.map(s => {
-    const saleItems: SaleItem[] = s.items.map(it => {
-      const prod = prodMap.get(it.productId)
-      const unitPrice = prod?.sellingPrice || 10000
-      const unitCost = prod?.costPrice || 6000
-      const lineTotal = it.quantity * unitPrice
-      return {
-        productId: it.productId,
-        productName: prod?.name || `Product #${it.productId}`,
-        quantity: it.quantity,
-        unitPrice,
-        unitCost,
-        lineTotal,
-      }
-    })
-    const subtotal = saleItems.reduce((sum, item) => sum + item.lineTotal, 0)
-    const discount = s.discount || 0
-    const total = Math.max(0, subtotal - discount)
-    return {
-      id: s.id,
-      cashierName: 'Shop Owner',
-      customerName: s.customer,
-      subtotal,
-      discount,
-      total,
-      paymentMethod: s.payment,
-      completedAt: s.completedAt,
-      items: saleItems,
-    }
-  })
-}
-
-export function populateDemoData(): GuestState {
-  const empty = seedState()
-  writeState(empty)
-  return empty
-}
-
-function createDemoAuditLogs(sales: Sale[], demo: Product[]): Array<{ id: string; user: string; action: string; details: string; level: string; timestamp: string }> {
-  return [
-    ...sales.slice(0, 35).map(s => ({
-      id: uuid(),
-      user: s.cashierName || 'Shop Owner',
-      action: 'Sale completed',
-      details: `Sale #${s.id.slice(0, 8)} for UGX ${s.total.toLocaleString()} (${s.paymentMethod.replace('_', ' ')}, ${s.items.length} items)`,
-      level: 'INFO',
-      timestamp: s.completedAt,
-    })),
-    ...demo.slice(0, 15).map(p => ({
-      id: uuid(),
-      user: 'Shop Owner',
-      action: 'Opening stock recorded',
-      details: `${p.name}: +${p.quantity} ${p.unit} (Opening stock)`,
-      level: 'AUDIT',
-      timestamp: new Date(Date.now() - 2 * 86400000).toISOString(),
-    })),
-    {
-      id: uuid(),
-      user: 'Shop Owner',
-      action: 'Shop profile configured',
-      details: 'Store currency set to UGX, address: Kampala, Uganda',
-      level: 'AUDIT',
-      timestamp: new Date(Date.now() - 3 * 86400000).toISOString(),
-    },
-    {
-      id: uuid(),
-      user: 'System',
-      action: 'Store initialized',
-      details: 'Demo catalog and opening stock generated',
-      level: 'INFO',
-      timestamp: new Date(Date.now() - 4 * 86400000).toISOString(),
-    },
-  ].sort((a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime())
-}
-
-function seedState(): GuestState {
+function createEmptyState(): GuestState {
   const existingPrefs = readExistingPreferences()
   return {
-    schemaVersion: 10,
+    schemaVersion: 13,
     guestDeviceId: getGuestDeviceId(),
     idempotencyKey: uuid(),
     demoData: false,
+    seedPurgeVersion: SEED_PURGE_VERSION,
     products: [],
     categories: [],
     sales: [],
@@ -1343,46 +311,137 @@ function seedState(): GuestState {
   }
 }
 
+function purgeSeedData(state: GuestState): void {
+  const seededProductIds = new Set(
+    state.products
+      .filter(product => {
+        const sku = String(product.sku ?? '').trim().toUpperCase()
+        const name = String(product.name ?? '').trim()
+        return sku.startsWith('CM-DEMO-') || sku.startsWith('DEMO-') || LEGACY_DEMO_PRODUCTS.get(sku) === name
+      })
+      .map(product => product.id),
+  )
+  const customProducts = state.products.filter(product => !seededProductIds.has(product.id))
+  state.products = customProducts
+  state.sales = state.sales.filter(sale => {
+    const id = String(sale.id ?? '')
+    return !id.startsWith('DEMO-')
+      && !LEGACY_DEMO_SALE_PATTERN.test(id)
+      && !(Array.isArray(sale.items) && sale.items.some(item => seededProductIds.has(item.productId)))
+  })
+  state.stockMovements = Array.isArray(state.stockMovements)
+    ? state.stockMovements.filter(movement => !seededProductIds.has(movement.productId))
+    : []
+  state.demoData = false
+  state.seedPurgeVersion = SEED_PURGE_VERSION
+  delete state.onlineSeedVersion
+  state.schemaVersion = 13
+  clearLocalSwrCache()
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value)
+}
+
+function migrateLegacyGuestState(raw: string): GuestState {
+  let legacy: unknown
+  try {
+    legacy = JSON.parse(raw)
+  } catch {
+    throw new Error('Legacy guest data could not be read and has been left unchanged.')
+  }
+  if (!isRecord(legacy) || !Array.isArray(legacy.products) || !Array.isArray(legacy.sales)) {
+    throw new Error('Legacy guest data is incomplete and has been left unchanged.')
+  }
+
+  const legacyDeviceId = typeof legacy.guestDeviceId === 'string' ? legacy.guestDeviceId : ''
+  if (!localStorage.getItem(DEVICE_KEY) && legacyDeviceId) {
+    localStorage.setItem(DEVICE_KEY, legacyDeviceId)
+  }
+  const defaults = createEmptyState()
+  const legacySettings = isRecord(legacy.settings) ? legacy.settings : {}
+  const legacyPreferences = isRecord(legacySettings.preferences) ? legacySettings.preferences : {}
+
+  return {
+    ...defaults,
+    schemaVersion: 13,
+    guestDeviceId: getGuestDeviceId(),
+    idempotencyKey: typeof legacy.idempotencyKey === 'string' && legacy.idempotencyKey
+      ? legacy.idempotencyKey
+      : uuid(),
+    products: legacy.products as Product[],
+    categories: Array.isArray(legacy.categories) ? legacy.categories as string[] : [],
+    sales: legacy.sales as Sale[],
+    stockMovements: Array.isArray(legacy.stockMovements)
+      ? legacy.stockMovements as GuestStockMovement[]
+      : [],
+    settings: {
+      shopName: typeof legacySettings.shopName === 'string' ? legacySettings.shopName : defaults.settings.shopName,
+      currency: typeof legacySettings.currency === 'string' ? legacySettings.currency : defaults.settings.currency,
+      address: typeof legacySettings.address === 'string' ? legacySettings.address : defaults.settings.address,
+      phone: typeof legacySettings.phone === 'string' ? legacySettings.phone : defaults.settings.phone,
+      receiptHeader: typeof legacySettings.receiptHeader === 'string' ? legacySettings.receiptHeader : defaults.settings.receiptHeader,
+      receiptFooter: typeof legacySettings.receiptFooter === 'string' ? legacySettings.receiptFooter : defaults.settings.receiptFooter,
+      receiptShowPhone: typeof legacySettings.receiptShowPhone === 'boolean'
+        ? legacySettings.receiptShowPhone
+        : defaults.settings.receiptShowPhone,
+      preferences: { ...defaults.settings.preferences, ...legacyPreferences },
+    },
+    demoData: typeof legacy.demoData === 'boolean' ? legacy.demoData : undefined,
+    seedPurgeVersion: typeof legacy.seedPurgeVersion === 'number' ? legacy.seedPurgeVersion : 0,
+    onlineSeedVersion: typeof legacy.onlineSeedVersion === 'number' ? legacy.onlineSeedVersion : undefined,
+    members: Array.isArray(legacy.members) ? legacy.members as GuestMember[] : [],
+    auditLogs: Array.isArray(legacy.auditLogs) ? legacy.auditLogs as GuestState['auditLogs'] : [],
+  }
+}
+
 function readState(): GuestState {
-  if (typeof localStorage !== 'undefined') {
-    if (localStorage.getItem(OLD_STORE_KEY)) {
+  let raw = typeof localStorage !== 'undefined' ? localStorage.getItem(STORE_KEY) : null
+  if (!raw && typeof localStorage !== 'undefined') {
+    const legacyRaw = localStorage.getItem(OLD_STORE_KEY)
+    if (legacyRaw) {
+      const migrated = migrateLegacyGuestState(legacyRaw)
+      writeState(migrated)
       localStorage.removeItem(OLD_STORE_KEY)
+      raw = localStorage.getItem(STORE_KEY)
     }
   }
-  const raw = typeof localStorage !== 'undefined' ? localStorage.getItem(STORE_KEY) : null
   if (!raw) {
-    const initial = seedState()
-    writeState(initial)
-    return initial
+    const state = createEmptyState()
+    writeState(state)
+    return state
   }
   let state: GuestState
   try {
     state = JSON.parse(raw) as GuestState
   } catch {
-    const initial = seedState()
-    writeState(initial)
-    return initial
+    throw new Error('Guest workspace data could not be read and has been left unchanged.')
   }
   if (state.guestDeviceId !== getGuestDeviceId()
     || !Array.isArray(state.products)
     || !Array.isArray(state.sales)
     || !Array.isArray(state.categories)) {
-    const initial = seedState()
-    writeState(initial)
-    return initial
+    throw new Error('Guest workspace data is incomplete or belongs to another device; it has been left unchanged.')
   }
-  // Automatically purge legacy demo data so users always find an empty workspace
-  if (state.demoData || (state.settings && state.settings.shopName === 'Demo Shop') || state.products.some(p => p.sku && (p.sku.startsWith('FTW-') || p.sku.startsWith('ELC-') || p.sku.startsWith('ACC-') || p.sku.startsWith('SNK-') || p.sku.startsWith('BEV-') || p.sku.startsWith('GRC-') || p.sku.startsWith('HSH-') || p.sku.startsWith('BTY-')))) {
-    const fresh = seedState()
-    writeState(fresh)
-    return fresh
-  }
-  if (!state.schemaVersion) {
-    state.schemaVersion = 10
-    writeState(state)
-  }
-  if (!state.auditLogs) {
+  let dirty = false
+  if (!Array.isArray(state.auditLogs)) {
     state.auditLogs = []
+    dirty = true
+  }
+  if (!Array.isArray(state.members)) {
+    state.members = []
+    dirty = true
+  }
+  if ((state.seedPurgeVersion ?? 0) < SEED_PURGE_VERSION) {
+    purgeSeedData(state)
+    dirty = true
+  } else {
+    if (!state.schemaVersion || state.schemaVersion < 13) {
+      state.schemaVersion = 13
+      dirty = true
+    }
+  }
+  if (dirty) {
     writeState(state)
   }
   return state
@@ -1399,7 +458,7 @@ function writeState(state: GuestState): void {
 function record(state: GuestState, action: string, details: string): void {
   state.auditLogs.unshift({
     id: uuid(),
-    user: 'Shop Owner',
+    user: currentLocalActorName(state),
     action,
     details,
     level: 'AUDIT',
@@ -1413,15 +472,10 @@ function productsFor(state: GuestState, url: URL): Product[] {
   return state.products
     .filter(product => (product as Product & { active?: boolean }).active !== false)
     .filter(product => !query || [product.name, product.sku, product.barcode, product.category].some(value => value.toLocaleLowerCase().includes(query)))
-    .sort((a, b) => a.name.localeCompare(b.name))
 }
 
-function dashboardFor(state: GuestState, url: URL) {
+function resolvePeriodBounds(period: string, explicitDate?: string) {
   const now = new Date()
-  const period = url.searchParams.get('period') ?? 'Daily'
-  const reportDate = url.searchParams.get('reportDate')?.trim()
-  const topDate = url.searchParams.get('date')?.trim()
-
   const day = new Date(now)
   day.setHours(0, 0, 0, 0)
 
@@ -1430,8 +484,8 @@ function dashboardFor(state: GuestState, url: URL) {
   let previousStart: Date
   let previousEnd: Date
 
-  if (reportDate) {
-    const parts = reportDate.split('-').map(Number)
+  if (explicitDate) {
+    const parts = explicitDate.split('-').map(Number)
     start = new Date(parts[0], parts[1] - 1, parts[2], 0, 0, 0, 0)
     end = new Date(start)
     end.setDate(end.getDate() + 1)
@@ -1460,6 +514,15 @@ function dashboardFor(state: GuestState, url: URL) {
     previousStart.setDate(previousStart.getDate() - 1)
     previousEnd = new Date(start)
   }
+
+  return { now, start, end, previousStart, previousEnd }
+}
+
+function dashboardFor(state: GuestState, url: URL) {
+  const period = url.searchParams.get('period') ?? 'Daily'
+  const reportDate = url.searchParams.get('reportDate')?.trim()
+  const topDate = url.searchParams.get('date')?.trim()
+  const { now, start, end, previousStart, previousEnd } = resolvePeriodBounds(period, reportDate)
 
   const selected = state.sales.filter(sale => {
     const completed = new Date(sale.completedAt)
@@ -1537,7 +600,12 @@ function dashboardFor(state: GuestState, url: URL) {
   }
   const todayStart = new Date(now)
   todayStart.setHours(0, 0, 0, 0)
-  const todaySales = state.sales.filter(sale => new Date(sale.completedAt) >= todayStart)
+  const todayEnd = new Date(todayStart)
+  todayEnd.setDate(todayEnd.getDate() + 1)
+  const todaySales = state.sales.filter(sale => {
+    const completed = new Date(sale.completedAt)
+    return completed >= todayStart && completed < todayEnd
+  })
   const activeProducts = productsFor(state, url)
   return {
     productCount: activeProducts.length,
@@ -1584,17 +652,26 @@ function updateProductStock(state: GuestState, id: number, delta: number, reason
 
 function businessIntelligenceFor(state: GuestState, url: URL) {
   const period = url.searchParams.get('period') ?? 'Daily'
+  const explicitDate = url.searchParams.get('date')?.trim()
+  const { start, end } = resolvePeriodBounds(period, explicitDate)
+
+  const selectedSales = state.sales.filter(sale => {
+    const completed = new Date(sale.completedAt)
+    return completed >= start && completed < end
+  })
+
   const peakSalesHours = Array.from({ length: 12 }, () => 0)
   const profits = new Map<string, number>()
   const pairs = new Map<string, number>()
-  for (const sale of state.sales) {
+  for (const sale of selectedSales) {
     const hour = new Date(sale.completedAt).getHours()
     const hourWindow = Math.floor(((hour - 6 + 24) % 24) / 2)
     peakSalesHours[hourWindow]++
     for (const item of sale.items) {
-      profits.set(item.productName, (profits.get(item.productName) ?? 0) + item.lineTotal - item.quantity * item.unitCost)
+      const discountShare = sale.subtotal > 0 ? (sale.discount * item.lineTotal) / sale.subtotal : 0
+      profits.set(item.productName, (profits.get(item.productName) ?? 0) + item.lineTotal - item.quantity * item.unitCost - discountShare)
     }
-    const names = sale.items.map(item => item.productName).sort()
+    const names = [...new Set(sale.items.map(item => item.productName))].sort()
     for (let first = 0; first < names.length; first++) {
       for (let second = first + 1; second < names.length; second++) {
         const key = `${names[first]}\u0000${names[second]}`
@@ -1619,16 +696,13 @@ export async function guestApiRequest<T>(path: string, options: { method?: strin
 
   if (url.pathname.endsWith('/public/workspace')) {
     return {
-      shopName: state.settings.shopName && state.settings.shopName !== 'Demo Shop' ? state.settings.shopName : 'My Shop',
+      shopName: state.settings.shopName || 'My Shop',
       currency: state.settings.currency || 'UGX',
       ownerName: (state.settings.preferences?.ownerName as string) || 'Shop Owner',
       demo: false,
     } as T
   }
-  if (url.pathname.endsWith('/demo/populate')) {
-    const populated = populateDemoData()
-    return { ok: true, productsCount: populated.products.length, salesCount: populated.sales.length } as T
-  }
+  if (url.pathname.endsWith('/demo/populate')) fail('Demo sample data is no longer available.')
   if (url.pathname.endsWith('/public/dashboard') || url.pathname.endsWith('/dashboard')) return dashboardFor(state, url) as T
   if (url.pathname.endsWith('/public/products') || url.pathname.endsWith('/products') && method === 'GET') {
     return { products: productsFor(state, url) } as T
@@ -1744,9 +818,22 @@ export async function guestApiRequest<T>(path: string, options: { method?: strin
     const subtotal = items.reduce((sum, item) => sum + item.lineTotal, 0)
     const discount = Number(body.discount ?? 0)
     if (!Number.isFinite(discount) || discount < 0 || discount > subtotal) fail('Discount must be between zero and the sale subtotal.')
+    const activeUser = readLocalAuthUser()
+    const activeRole = String(activeUser?.role ?? '').toLowerCase()
+    const appSettings = state.settings.preferences?.applicationSettings as Record<string, unknown> | undefined
+    if (discount > 0 && activeRole !== 'owner' && activeRole !== 'manager') {
+      if (activeRole !== 'cashier') fail('Only an owner or manager can apply a discount.')
+      if (appSettings?.requirePinForDiscounts === true) {
+        const configuredPIN = String(appSettings.discountPin ?? '')
+        const suppliedPIN = String(body.discountSupervisorPin ?? '')
+        if (configuredPIN.length !== 4 || suppliedPIN.length !== 4 || configuredPIN !== suppliedPIN) {
+          fail('A valid supervisor PIN is required to apply this discount.')
+        }
+      }
+    }
     const sale: Sale = {
       id: uuid(),
-      cashierName: 'Shop Owner',
+      cashierName: currentLocalActorName(state),
       customerName: String(body.customerName ?? ''),
       subtotal,
       discount,
@@ -1783,8 +870,34 @@ export async function guestApiRequest<T>(path: string, options: { method?: strin
     return { logo } as T
   }
   if (url.pathname.endsWith('/settings/preferences') && method === 'GET') {
-    const raw = state.settings.preferences
-    return { preferences: raw, permissions: [], staffPermissions: {} } as T
+    const raw = structuredClone(state.settings.preferences || {})
+    const staffPermissions: Record<string, string[]> = {}
+    for (const member of state.members) {
+      if (Array.isArray(member.permissions) && member.permissions.length > 0) {
+        staffPermissions[member.id] = member.permissions
+      }
+    }
+    const authUser = readLocalAuthUser()
+    const activeMember = authUser?.shopId === 'guest-device' && authUser.id && authUser.id !== 'guest'
+      ? state.members.find(member => member.id === authUser.id)
+      : undefined
+    const permissions = activeMember && Array.isArray(activeMember.permissions) ? activeMember.permissions : []
+    if (String(authUser?.role ?? '').toLowerCase() === 'cashier' && raw.applicationSettings && typeof raw.applicationSettings === 'object') {
+      ;(raw.applicationSettings as Record<string, unknown>).discountPin = ''
+    }
+    return { preferences: raw, permissions, staffPermissions } as T
+  }
+  if (url.pathname.endsWith('/settings/verify-discount-pin') && method === 'POST') {
+    const authUser = readLocalAuthUser()
+    const settings = state.settings.preferences?.applicationSettings as Record<string, unknown> | undefined
+    const configuredPIN = String(settings?.discountPin ?? '')
+    const candidate = String(body.pin ?? '')
+    const valid = String(authUser?.role ?? '').toLowerCase() === 'cashier'
+      && settings?.requirePinForDiscounts === true
+      && candidate.length === 4
+      && configuredPIN.length === 4
+      && configuredPIN === candidate
+    return { valid } as T
   }
   if (url.pathname.endsWith('/settings/preferences') && method === 'PUT') {
     state.settings.preferences = {
@@ -1798,17 +911,129 @@ export async function guestApiRequest<T>(path: string, options: { method?: strin
   if (url.pathname.endsWith('/auth/profile') && method === 'PUT') {
     const fullName = String(body.fullName ?? 'Shop Owner').trim() || 'Shop Owner'
     const username = String(body.username ?? '').trim()
+    if (username && (username.length < 2 || username.length > 40 || /\s/.test(username))) {
+      fail('Admin username must be 2–40 characters with no spaces.')
+    }
     if (!state.settings.preferences) state.settings.preferences = {}
+    if (typeof body.password === 'string' && body.password.length > 0) {
+      if (body.password.length < 8 || body.password.length > 72) {
+        fail('Admin password must be between 8 and 72 characters.')
+      }
+      state.settings.preferences.adminPasswordHash = await hashLocalPassword(body.password)
+    }
     state.settings.preferences.ownerName = fullName
     state.settings.preferences.owner = fullName
     if (username) state.settings.preferences.adminUsername = username
     record(state, 'Profile updated', fullName)
     writeState(state)
-    return (username ? { fullName, username } : { fullName }) as T
+    return {
+      fullName,
+      ...(username ? { username } : {}),
+      hasAdminPassword: Boolean(state.settings.preferences.adminPasswordHash),
+    } as T
   }
   if (url.pathname.endsWith('/auth/profile') && method === 'GET') {
     const fullName = String(state.settings.preferences?.ownerName || 'Shop Owner')
-    return { fullName } as T
+    const username = String(state.settings.preferences?.adminUsername || '').trim()
+    const hasAdminPassword = Boolean(state.settings.preferences?.adminPasswordHash)
+    return {
+      fullName,
+      ...(username ? { username } : {}),
+      hasAdminPassword,
+    } as T
+  }
+  if (url.pathname.endsWith('/auth/logout') && method === 'POST') {
+    return undefined as T
+  }
+  if (url.pathname.endsWith('/auth/login') && method === 'POST') {
+    const identifier = String(body.email ?? '').trim().toLowerCase()
+    const password = String(body.password ?? '')
+    const requestedRole = String(body.role ?? '').trim().toLowerCase()
+    if (!identifier) fail('Please enter your username.')
+
+    if (requestedRole === 'admin' || requestedRole === 'owner' || requestedRole === 'administrator') {
+      const adminUsername = String(state.settings.preferences?.adminUsername ?? '').trim()
+      const adminPasswordHash = String(state.settings.preferences?.adminPasswordHash ?? '')
+      if (!adminUsername) {
+        fail('This workspace does not have an Admin account yet. Create your Admin username and password in Settings first.')
+      }
+      if (identifier !== adminUsername.toLowerCase()) {
+        fail('No Admin account with that username exists in this workspace.')
+      }
+      if (!password) {
+        fail('Please enter your administrator password.')
+      }
+      if (adminPasswordHash) {
+        const valid = await verifyLocalPassword(password, adminPasswordHash)
+        if (!valid) fail('Password is incorrect.')
+      } else {
+        if (password.length < 8) fail('Password is incorrect.')
+        if (!state.settings.preferences) state.settings.preferences = {}
+        state.settings.preferences.adminPasswordHash = await hashLocalPassword(password)
+      }
+      const ownerName = String(state.settings.preferences?.ownerName || 'Shop Owner')
+      state.auditLogs.unshift({
+        id: uuid(),
+        user: ownerName,
+        action: 'Admin signed in',
+        details: adminUsername,
+        level: 'AUDIT',
+        timestamp: new Date().toISOString(),
+      })
+      state.auditLogs = state.auditLogs.slice(0, 500)
+      writeState(state)
+      return {
+        user: {
+          id: 'guest',
+          shopId: 'guest-device',
+          fullName: ownerName,
+          username: adminUsername,
+          email: '',
+          role: 'owner',
+          shopName: state.settings.shopName || 'My Shop',
+          currency: state.settings.currency || 'UGX',
+        },
+      } as T
+    }
+
+    const matchingMembers = state.members.filter(member => {
+      const memberEmail = member.email.trim().toLowerCase()
+      const memberName = member.fullName.trim().toLowerCase()
+      const emailPrefix = memberEmail.split('@')[0]?.trim() ?? ''
+      const matchesIdentifier = memberEmail === identifier || memberName === identifier || emailPrefix === identifier
+      const matchesRole = !requestedRole || member.role.toLowerCase() === requestedRole
+      return matchesIdentifier && matchesRole
+    })
+    const activeMember = matchingMembers.find(member => member.active)
+    if (!activeMember) {
+      if (matchingMembers.length > 0) {
+        throw new Error('This staff account has been deactivated. Contact an Administrator.')
+      }
+      throw new Error(`No active ${requestedRole || 'staff'} account with that username exists in this workspace.`)
+    }
+    const staffName = activeMember.fullName || activeMember.email
+    state.auditLogs.unshift({
+      id: uuid(),
+      user: staffName,
+      action: 'Staff signed in',
+      details: `${staffName} (${activeMember.role})`,
+      level: 'AUDIT',
+      timestamp: new Date().toISOString(),
+    })
+    state.auditLogs = state.auditLogs.slice(0, 500)
+    writeState(state)
+    return {
+      user: {
+        id: activeMember.id,
+        shopId: 'guest-device',
+        fullName: staffName,
+        username: activeMember.email,
+        email: activeMember.email,
+        role: activeMember.role.toLowerCase(),
+        shopName: state.settings.shopName || 'My Shop',
+        currency: state.settings.currency || 'UGX',
+      },
+    } as T
   }
   if (url.pathname.endsWith('/business-intelligence')) return businessIntelligenceFor(state, url) as T
   if (url.pathname.endsWith('/audit-logs')) {
@@ -1857,7 +1082,14 @@ export async function guestApiRequest<T>(path: string, options: { method?: strin
 }
 
 export function exportGuestBundle(): GuestBundle {
-  const { members: _members, auditLogs: _auditLogs, demoData: _demoData, ...bundle } = readState()
+  const {
+    members: _members,
+    auditLogs: _auditLogs,
+    demoData: _demoData,
+    seedPurgeVersion: _seedPurgeVersion,
+    onlineSeedVersion: _onlineSeedVersion,
+    ...bundle
+  } = readState()
   return {
     ...bundle,
     schemaVersion: 1,
@@ -1867,10 +1099,11 @@ export function exportGuestBundle(): GuestBundle {
 export function clearGuestDataAfterClaim(): void {
   const deviceId = getGuestDeviceId()
   writeState({
-    schemaVersion: 1,
+    schemaVersion: 13,
     guestDeviceId: deviceId,
     idempotencyKey: uuid(),
     demoData: false,
+    seedPurgeVersion: SEED_PURGE_VERSION,
     products: [],
     categories: [],
     sales: [],
@@ -1891,5 +1124,7 @@ export function clearGuestDataAfterClaim(): void {
 }
 
 export function resetGuestData(): void {
-  localStorage.setItem(STORE_KEY, JSON.stringify(seedState()))
+  const state = createEmptyState()
+  localStorage.setItem(STORE_KEY, JSON.stringify(state))
+  clearLocalSwrCache()
 }

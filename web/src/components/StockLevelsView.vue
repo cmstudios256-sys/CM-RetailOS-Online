@@ -16,10 +16,23 @@ const loading = ref(true)
 const showSkeleton = useDelayedSkeleton(loading, 200)
 const error = ref('')
 
+function formatStockUnit(unit: string, quantity: number) {
+  const value = (unit || 'pcs').trim()
+  const lower = value.toLowerCase()
+  const canonical: Record<string, string> = { pc: 'piece', pcs: 'piece', pieces: 'piece' }
+  const singular = canonical[lower] || value
+  if (quantity === 1 || !singular) return singular
+  if (canonical[lower]) return 'pieces'
+  if (/s$/i.test(singular)) return singular
+  if (/[^aeiou]y$/i.test(singular)) return singular.slice(0, -1) + 'ies'
+  if (/(ch|sh|x|z)$/i.test(singular)) return singular + 'es'
+  return singular + 's'
+}
+
 const { isPhone } = usePhoneBreakpoint()
 const { isMobileOrTablet } = useMobileOrTabletBreakpoint()
 
-let savedStockViewMode = (typeof localStorage !== 'undefined' ? localStorage.getItem('cm_stock_levels_view_mode') : null) as 'grid' | 'list' | null
+let savedStockViewMode: 'grid' | 'list' | null = null
 const viewMode = ref<'grid' | 'list'>(
   isMobileOrTablet.value ? 'grid' : savedStockViewMode === 'grid' ? 'grid' : 'list',
 )
@@ -68,7 +81,8 @@ const filteredProducts = computed(() => {
 
 const stockGridRef = ref<HTMLElement | null>(null)
 const stockGridColumns = ref(4)
-const stockGridRowHeight = computed(() => isPhone.value ? 190 : (isMobileOrTablet.value ? 205 : 192))
+const STOCK_GRID_ROW_GAP = 16
+const stockGridRowHeight = computed(() => isPhone.value ? 184 : 198)
 
 function updateStockGridColumns() {
   if (isPhone.value) {
@@ -87,7 +101,7 @@ const stockGridRowCount = computed(() =>
 const stockGridVirtualizer = useVirtualizer(computed(() => ({
   count: stockGridRowCount.value,
   getScrollElement: () => stockGridRef.value,
-  estimateSize: () => stockGridRowHeight.value,
+  estimateSize: () => stockGridRowHeight.value + STOCK_GRID_ROW_GAP,
   overscan: 3,
 })))
 
@@ -282,7 +296,7 @@ onUnmounted(() => {
         <div
           v-else
           class="stock-virtual-grid-spacer"
-          :style="{ height: `${stockGridVirtualizer.getTotalSize()}px` }"
+          :style="{ height: `${Math.max(0, stockGridVirtualizer.getTotalSize() - STOCK_GRID_ROW_GAP)}px` }"
         >
           <div
             v-for="virtualRow in virtualStockGridRows"
@@ -290,7 +304,7 @@ onUnmounted(() => {
             class="stock-virtual-grid-row"
             :style="{
               transform: `translateY(${virtualRow.start}px)`,
-              height: isPhone ? '184px' : '198px',
+              height: `${stockGridRowHeight}px`,
               gridTemplateColumns: `repeat(${stockGridColumns}, minmax(0, 1fr))`,
             }"
           >
@@ -316,7 +330,7 @@ onUnmounted(() => {
                 <div>
                   <dt>Current Stock</dt>
                   <dd class="stock-qty-val">
-                    {{ formatQuantity(product.quantity) }} <span class="stock-unit">{{ product.unit }}</span>
+                    {{ formatQuantity(product.quantity) }} <span class="stock-unit">{{ formatStockUnit(product.unit, product.quantity) }}</span>
                   </dd>
                 </div>
                 <div>
@@ -367,8 +381,16 @@ onUnmounted(() => {
             :style="{ transform: `translateY(${virtualRow.start}px)`, height: `${virtualRow.size}px` }"
           >
             <template v-if="filteredProducts[virtualRow.index]">
-              <span class="font-medium text-slate-200">{{ filteredProducts[virtualRow.index].name }}</span>
-              <span>{{ filteredProducts[virtualRow.index].category || 'General' }}</span>
+              <span class="font-medium text-slate-200">
+                <span class="table-product-name" :title="filteredProducts[virtualRow.index].name">
+                  {{ filteredProducts[virtualRow.index].name }}
+                </span>
+              </span>
+              <span>
+                <span class="table-category-name" :title="filteredProducts[virtualRow.index].category || 'General'">
+                  {{ filteredProducts[virtualRow.index].category || 'General' }}
+                </span>
+              </span>
               <span class="font-semibold">{{ formatQuantity(filteredProducts[virtualRow.index].quantity) }}</span>
               <span class="text-slate-400">{{ filteredProducts[virtualRow.index].unit }}</span>
               <span>{{ formatMoney(projectedRevenue(filteredProducts[virtualRow.index]), currency) }}</span>
@@ -807,8 +829,26 @@ onUnmounted(() => {
 }
 
 .stock-list-header {
-  grid-template-columns: minmax(160px, 1.5fr) minmax(120px, 1.1fr) minmax(95px, 0.9fr) minmax(75px, 0.7fr) minmax(165px, 1.4fr) minmax(155px, 1.3fr) minmax(130px, 1.1fr) minmax(105px, 1fr);
+  grid-template-columns: minmax(140px, 1.2fr) minmax(90px, 0.8fr) minmax(123px, 0.1fr) minmax(56px, 0.1fr) minmax(156px, 0.1fr) minmax(142px, 0.1fr) minmax(124px, 0.1fr) minmax(90px, 0.1fr);
   min-width: 1005px;
+}
+
+.stock-list-header > span:nth-child(3),
+.stock-list-header > span:nth-child(4) {
+  padding-left: 0.25rem;
+  padding-right: 0.25rem;
+}
+
+.stock-list-header > span:nth-child(8) {
+  padding-left: 0.15rem;
+  padding-right: 0.15rem;
+}
+
+.stock-list-header > span:nth-child(5),
+.stock-list-header > span:nth-child(6),
+.stock-list-header > span:nth-child(7) {
+  padding-left: 0.25rem;
+  padding-right: 0.25rem;
 }
 
 .virtual-list-header {
@@ -846,6 +886,16 @@ onUnmounted(() => {
   left: 0;
   right: 0;
   top: 0;
+}
+
+.table-product-name,
+.table-category-name {
+  display: block;
+  width: 100%;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .virtual-list-row:hover {

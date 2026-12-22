@@ -27,11 +27,10 @@ export const externalChartTooltipHandler = ({ chart, tooltip }: ChartTooltipCont
     tooltipEl.dataset.chartTooltip = String(chart.id)
 
     Object.assign(tooltipEl.style, {
-      background: 'var(--bg-surface, #0f172a)',
+      background: 'var(--chart-tooltip-bg, rgba(15, 23, 42, 0.5))',
       backdropFilter: 'blur(16px)',
       WebkitBackdropFilter: 'blur(16px)',
       borderRadius: '8px',
-      border: '1px solid var(--border-color, #334155)',
       color: 'var(--text-primary, #f8fafc)',
       opacity: '0',
       pointerEvents: 'none',

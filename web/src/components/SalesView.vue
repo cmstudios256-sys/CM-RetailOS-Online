@@ -10,11 +10,10 @@ import { downloadCsv, escapeHtml, openPrintDocument, receiptNumber, shortSaleId 
 import { useDelayedSkeleton } from '../utils/useDelayedSkeleton'
 import { useMobileOrTabletBreakpoint, usePhoneBreakpoint, useTabletBreakpoint } from '../utils/breakpoints'
 import {
-  autoConnectSavedBluetoothPrinter,
-  getDefaultBluetoothPrinter,
-  buildEscPosReceipt,
-  sendToBluetoothPrinter,
-} from '../utils/bluetoothPrinter'
+  autoConnectSavedDirectPrinters,
+  getDefaultDirectPrinter,
+  printSaleToDirectPrinter,
+} from '../utils/directPrinter'
 
 type ShopReceiptSettings = {
   shopName: string
@@ -48,6 +47,7 @@ const filteredSales = computed(() =>
       || receiptNumber(sale).toLowerCase().includes(query)
       || sale.cashierName.toLowerCase().includes(query)
       || sale.customerName.toLowerCase().includes(query)
+      || formatPaymentMethod(sale.paymentMethod).toLowerCase().includes(query)
       || sale.items.some(item => item.productName.toLowerCase().includes(query))
     const matchesDate = !selectedDate.value || formatISODate(sale.completedAt) === selectedDate.value
     return matchesSearch && matchesDate
@@ -95,6 +95,11 @@ function getSaleItemsCount(sale: Sale) {
   return sale.items.reduce((sum, item) => sum + item.quantity, 0)
 }
 
+function formatPaymentMethod(method: string | undefined) {
+  const value = String(method || 'cash').replace(/_/g, ' ')
+  return value.replace(/\b\w/g, character => character.toUpperCase())
+}
+
 function calculateTotalCost(sale: Sale) {
   return sale.items.reduce((sum, item) => sum + (item.unitCost || 0) * item.quantity, 0)
 }
@@ -127,7 +132,7 @@ function exportSalesHistory() {
       `${formatDate(sale.completedAt)} ${formatTime(sale.completedAt)}`,
       sale.cashierName || 'Admin',
       sale.customerName || 'Walk-in customer',
-      sale.paymentMethod,
+      formatPaymentMethod(sale.paymentMethod),
       formatQuantity(getSaleItemsCount(sale)),
       sale.subtotal,
       sale.discount,
@@ -146,6 +151,7 @@ function printSalesHistory() {
     <tr>
       <td>#${escapeHtml(shortSaleId(sale.id))}</td>
       <td>${escapeHtml(formatDate(sale.completedAt))} ${escapeHtml(formatTime(sale.completedAt))}</td>
+      <td>${escapeHtml(formatPaymentMethod(sale.paymentMethod))}</td>
       <td class="num">${escapeHtml(formatQuantity(getSaleItemsCount(sale)))}</td>
       <td class="num">${escapeHtml(formatMoney(sale.total, props.currency))}</td>
       <td class="num">${escapeHtml(formatMoney(calculateProfit(sale), props.currency))}</td>
@@ -167,7 +173,7 @@ function printSalesHistory() {
     </div>
     <table>
       <thead>
-        <tr><th>Sale ID</th><th>Date</th><th class="num">Items</th><th class="num">Total</th><th class="num">Profit</th><th>Status</th></tr>
+        <tr><th>Sale ID</th><th>Date</th><th>Payment Method</th><th class="num">Items</th><th class="num">Total</th><th class="num">Profit</th><th>Status</th></tr>
       </thead>
       <tbody>${rows}</tbody>
     </table>`,
@@ -178,10 +184,10 @@ function printReceipt(sale: Sale) {
   const settings = shopSettings.value
   const storeTitle = settings?.shopName || props.shopName
   const prefs = readOnlinePrefs()
-  const btPrinter = getDefaultBluetoothPrinter()
+  const directPrinter = getDefaultDirectPrinter(isMobileOrTablet.value)
 
-  if (btPrinter) {
-    const bytes = buildEscPosReceipt(sale, {
+  if (directPrinter) {
+    printSaleToDirectPrinter(sale, directPrinter, {
       shopName: storeTitle,
       currency: props.currency,
       phone: prefs.receiptsSettings?.showPhone !== false ? settings?.phone : undefined,
@@ -189,19 +195,9 @@ function printReceipt(sale: Sale) {
       headerText: prefs.receiptsSettings?.headerText ?? settings?.receiptHeader,
       footerText: prefs.receiptsSettings?.footerText ?? settings?.receiptFooter,
       showCashier: prefs.receiptsSettings?.showCashier !== false,
-      paperWidth: btPrinter.paperWidth || '58mm',
-    })
-    const copies = Math.max(1, Math.min(5, prefs.receiptsSettings?.printCopies || 1))
-    const runPrint = async () => {
-      for (let i = 0; i < copies; i++) {
-        await sendToBluetoothPrinter(btPrinter, bytes)
-        if (i < copies - 1) {
-          await new Promise(resolve => setTimeout(resolve, 400))
-        }
-      }
-    }
-    runPrint().catch(err => {
-      error.value = err instanceof Error ? err.message : 'Bluetooth printer error.'
+      copies: prefs.receiptsSettings?.printCopies || 1,
+    }).catch(err => {
+      error.value = err instanceof Error ? err.message : 'Thermal printer error.'
       if (isMobileOrTablet.value) {
         saleToShare.value = sale
       }
@@ -314,7 +310,7 @@ onMounted(() => {
   mobileTouch.value = isTouchDevice()
   window.addEventListener('online-prefs-updated', handleOnlinePrefsUpdated)
   void loadSales()
-  void autoConnectSavedBluetoothPrinter().catch(() => {})
+  void autoConnectSavedDirectPrinters().catch(() => {})
 })
 
 onUnmounted(() => {
@@ -417,7 +413,7 @@ onUnmounted(() => {
               <div class="mobile-card-badges">
                 <span class="mobile-card-pill">{{ formatQuantity(getSaleItemsCount(filteredSales[virtualRow.index])) }} items</span>
                 <span class="status-badge status-completed">Completed</span>
-                <span class="mobile-card-pill mobile-card-payment">{{ filteredSales[virtualRow.index].paymentMethod }}</span>
+                <span class="mobile-card-pill mobile-card-payment">{{ formatPaymentMethod(filteredSales[virtualRow.index].paymentMethod) }}</span>
               </div>
               <dl class="mobile-card-grid">
                 <div>
@@ -469,6 +465,7 @@ onUnmounted(() => {
           <div class="virtual-list-header sales-list-header">
             <span>Sale ID</span>
             <span>Date</span>
+            <span>Payment</span>
             <span>Items</span>
             <span>Total</span>
             <span>Profit</span>
@@ -480,6 +477,7 @@ onUnmounted(() => {
           <div v-for="i in 8" :key="i" class="sales-skeleton-row">
             <div class="skeleton-box skeleton-shimmer" style="width: 70px; height: 18px;"></div>
             <div class="skeleton-box skeleton-shimmer" style="width: 110px; height: 18px;"></div>
+            <div class="skeleton-box skeleton-shimmer" style="width: 75px; height: 18px;"></div>
             <div class="skeleton-box skeleton-shimmer" style="width: 50px; height: 18px;"></div>
             <div class="skeleton-box skeleton-shimmer" style="width: 85px; height: 18px;"></div>
             <div class="skeleton-box skeleton-shimmer" style="width: 80px; height: 18px;"></div>
@@ -508,6 +506,7 @@ onUnmounted(() => {
               <template v-if="filteredSales[virtualRow.index]">
                 <span class="font-medium text-slate-200">#{{ shortSaleId(filteredSales[virtualRow.index].id) }}</span>
                 <span>{{ formatDate(filteredSales[virtualRow.index].completedAt) }} {{ formatTime(filteredSales[virtualRow.index].completedAt) }}</span>
+                <span class="payment-method-cell">{{ formatPaymentMethod(filteredSales[virtualRow.index].paymentMethod) }}</span>
                 <span>{{ formatQuantity(getSaleItemsCount(filteredSales[virtualRow.index])) }}</span>
                 <span class="font-semibold">{{ formatMoney(filteredSales[virtualRow.index].total, currency) }}</span>
                 <span
@@ -567,6 +566,10 @@ onUnmounted(() => {
               <span class="info-value">{{ selectedSale.cashierName || 'Admin' }}</span>
             </div>
             <div class="info-item">
+              <span class="info-label">Payment Method</span>
+              <span class="info-value">{{ formatPaymentMethod(selectedSale.paymentMethod) }}</span>
+            </div>
+            <div class="info-item">
               <span class="info-label">Status</span>
               <span class="status-badge status-completed" style="width: fit-content;">Completed</span>
             </div>
@@ -587,8 +590,8 @@ onUnmounted(() => {
                 <tr v-for="(item, idx) in selectedSale.items" :key="`${item.productId}-${idx}`">
                   <td class="font-medium item-name-cell">{{ item.productName }}</td>
                   <td class="text-center">{{ formatQuantity(item.quantity) }}</td>
-                  <td class="text-right">{{ formatMoney(item.unitPrice, currency) }}</td>
-                  <td class="text-right font-semibold">{{ formatMoney(item.lineTotal, currency) }}</td>
+                  <td class="text-right sale-money-cell">{{ formatMoney(item.unitPrice, currency) }}</td>
+                  <td class="text-right font-semibold sale-money-cell">{{ formatMoney(item.lineTotal, currency) }}</td>
                 </tr>
               </tbody>
             </table>
@@ -864,8 +867,14 @@ onUnmounted(() => {
 }
 
 .sales-list-header {
-  grid-template-columns: minmax(110px, 1.1fr) minmax(175px, 1.6fr) minmax(65px, 0.6fr) minmax(110px, 1.1fr) minmax(110px, 1.1fr) minmax(105px, 1fr) minmax(95px, 0.9fr);
-  min-width: 770px;
+  grid-template-columns: minmax(100px, 1.05fr) minmax(165px, 1.5fr) minmax(95px, 0.9fr) minmax(55px, 0.55fr) minmax(105px, 1fr) minmax(105px, 1fr) minmax(100px, 0.95fr) minmax(95px, 0.9fr);
+  min-width: 870px;
+}
+
+.payment-method-cell {
+  color: var(--text-secondary);
+  font-size: 0.78rem;
+  text-transform: capitalize;
 }
 
 .virtual-list-header {
@@ -1030,14 +1039,22 @@ tbody tr:hover {
   background-color: var(--bg-sidebar, #0f172a);
   border: 1px solid var(--border-subtle, rgba(255, 255, 255, 0.08));
   border-radius: 16px;
-  width: 100%;
-  max-width: 600px;
+  width: min(620px, calc(100vw - 32px));
+  max-width: 620px;
   max-height: 90vh;
   box-shadow: 0 25px 60px -12px rgba(0, 0, 0, 0.6);
   display: flex;
   flex-direction: column;
   box-sizing: border-box;
   overflow: hidden;
+}
+
+@media (min-width: 640px) and (max-width: 1080px) {
+  .workspace-content .modal-content.sale-details-modal,
+  .modal-content.sale-details-modal {
+    width: min(94vw, 600px);
+    max-width: 600px;
+  }
 }
 
 .modal-header {
@@ -1150,7 +1167,14 @@ tbody tr:hover {
   outline: none !important;
   border-radius: 0;
   background: transparent !important;
+  height: auto;
+  min-height: 0;
+  max-height: 240px;
+  flex: 0 0 auto;
+  overflow-y: auto;
   overflow-x: auto;
+  padding-right: 4px;
+  box-sizing: border-box;
   -webkit-overflow-scrolling: touch;
   max-width: 100%;
   min-width: 0;
@@ -1159,13 +1183,16 @@ tbody tr:hover {
 .items-table {
   width: 100%;
   min-width: 0;
+  table-layout: auto;
   border-collapse: collapse;
   background: transparent !important;
 }
 
 .items-table th {
-  background: transparent !important;
-  background-color: transparent !important;
+  position: sticky;
+  top: 0;
+  z-index: 20;
+  background-color: var(--bg-surface);
   color: #94a3b8;
   font-size: 0.72rem;
   font-weight: 700;
@@ -1178,27 +1205,42 @@ tbody tr:hover {
 }
 
 .items-table th:first-child {
-  padding-left: 0;
+  text-align: left;
+  padding-left: 8px;
 }
 
-.items-table th:last-child {
-  padding-right: 0;
+.items-table th:nth-child(2),
+.items-table td:nth-child(2) {
+  width: 1%;
+  white-space: nowrap;
+  text-align: center;
+  padding-left: 10px;
+  padding-right: 10px;
+}
+
+.items-table th:nth-child(3),
+.items-table th:nth-child(4) {
+  width: 1%;
+  white-space: nowrap;
+  text-align: right;
+  padding-left: 12px;
+  padding-right: 8px;
 }
 
 .items-table td {
   padding: 10px 8px;
   border-bottom: 1px solid rgba(255, 255, 255, 0.05);
   border-right: none;
-  font-size: 0.875rem;
+  font-size: 0.85rem;
   color: #e2e8f0;
 }
 
 .items-table td:first-child {
-  padding-left: 0;
+  padding-left: 8px;
 }
 
 .items-table td:last-child {
-  padding-right: 0;
+  padding-right: 8px;
 }
 
 .items-table tbody tr:last-child td {
@@ -1208,6 +1250,19 @@ tbody tr:hover {
 .item-name-cell {
   color: #f8fafc;
   font-weight: 600;
+  text-align: left;
+  white-space: normal;
+  overflow-wrap: break-word;
+  word-break: normal;
+}
+
+.sale-money-cell {
+  width: 1%;
+  white-space: nowrap;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+  padding-left: 12px !important;
+  padding-right: 8px !important;
 }
 
 .sale-summary {
@@ -1461,6 +1516,7 @@ tbody tr:hover {
   .items-table {
     width: 100% !important;
     min-width: 0 !important;
+    table-layout: auto !important;
   }
 
   .items-table th,
@@ -1471,18 +1527,29 @@ tbody tr:hover {
 
   .items-table th:first-child,
   .items-table td:first-child {
-    padding-left: 0 !important;
+    padding-left: 6px !important;
   }
 
   .items-table th:last-child,
   .items-table td:last-child {
-    padding-right: 0 !important;
+    padding-right: 6px !important;
   }
 
   .items-table td:first-child {
-    max-width: 120px;
+    max-width: none;
+    text-align: left !important;
     white-space: normal !important;
-    word-break: break-word !important;
+    overflow-wrap: break-word !important;
+    word-break: normal !important;
+  }
+
+  .items-table td.sale-money-cell {
+    width: 1%;
+    padding-left: 8px !important;
+    padding-right: 6px !important;
+    font-size: 0.78rem !important;
+    letter-spacing: normal;
+    white-space: nowrap !important;
   }
 
   .sale-summary {
@@ -1560,8 +1627,7 @@ tbody tr:hover {
 }
 
 [data-theme='light'] .items-table th {
-  background: transparent !important;
-  background-color: transparent !important;
+  background-color: var(--bg-surface) !important;
   color: #475569 !important;
   border-bottom: 1px solid #e2e8f0 !important;
 }

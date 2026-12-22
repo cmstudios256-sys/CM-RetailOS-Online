@@ -4,7 +4,7 @@ import { ArrowRight, Eye, EyeOff, Lock, MapPin, Phone, Store, UserCheck } from '
 import { ApiError, apiRequest, applyOnlinePrefsToDom, clearApiSwrCache, clearSignedInUserLocalData, setApiMode, syncOnlinePrefsFromServer, type User } from './api'
 import { clearGuestDataAfterClaim } from './guestStore'
 import WorkspaceShell from './components/WorkspaceShell.vue'
-import { autoConnectSavedBluetoothPrinter } from './utils/bluetoothPrinter'
+import { autoConnectSavedDirectPrinters } from './utils/directPrinter'
 import { useMobileOrTabletBreakpoint, usePhoneBreakpoint } from './utils/breakpoints'
 
 const { isPhone } = usePhoneBreakpoint()
@@ -27,6 +27,8 @@ const demoMode = ref(false)
 const loading = ref(true)
 const loadError = ref('')
 const claimNotice = ref('')
+const initialWorkspacePage = ref<string | undefined>(undefined)
+const initialWorkspaceSettingsTab = ref<string | undefined>(undefined)
 const businessSetupOpen = ref(false)
 const businessSetupLoading = ref(false)
 const businessSetupSaving = ref(false)
@@ -105,6 +107,8 @@ async function beginGoogleConnect(requestedPage: string): Promise<void> {
       ? error.message
       : 'Google sign-in could not be reached. Check your connection and try again.'
     return
+  } finally {
+    if (guestMode.value) setApiMode('guest')
   }
 
   const params = new URLSearchParams({ next: requestedPage })
@@ -220,16 +224,18 @@ function trapBusinessSetupFocus(event: KeyboardEvent): void {
 async function openGuestWorkspace(): Promise<void> {
   setApiMode('guest')
   const workspace = await apiRequest<{ shopName: string; currency: string; ownerName?: string; demo: boolean }>('/public/workspace')
+  const profile = await apiRequest<{ fullName?: string; username?: string }>('/auth/profile')
   businessSetupOpen.value = false
   guestMode.value = true
-  demoMode.value = false
+  demoMode.value = workspace.demo
   user.value = {
     id: 'guest',
     shopId: 'guest-device',
-    fullName: workspace.ownerName || 'Shop Owner',
+    fullName: workspace.ownerName || profile.fullName || 'Shop Owner',
+    username: profile.username,
     email: '',
     role: 'owner',
-    shopName: workspace.shopName && workspace.shopName !== 'Demo Shop' ? workspace.shopName : 'My Shop',
+    shopName: workspace.shopName || 'My Shop',
     currency: workspace.currency || 'UGX',
   }
 }
@@ -248,6 +254,33 @@ async function openWorkspace(): Promise<void> {
   if (cachedUserRaw) {
     try {
       const parsed = JSON.parse(cachedUserRaw) as User
+      if (parsed && parsed.id && parsed.id !== 'guest' && parsed.shopId === 'guest-device') {
+        setApiMode('guest')
+        const [membersResult, workspace] = await Promise.all([
+          apiRequest<{ members: { id: string; fullName: string; email: string; role: string; active: boolean }[] }>('/team-members'),
+          apiRequest<{ shopName: string; currency: string; demo: boolean }>('/public/workspace'),
+        ])
+        const member = membersResult.members.find(item => item.id === parsed.id && item.active)
+        if (member) {
+          guestMode.value = true
+          demoMode.value = workspace.demo
+          user.value = {
+            ...parsed,
+            fullName: member.fullName || parsed.fullName,
+            username: member.email || parsed.username,
+            email: member.email || parsed.email,
+            role: member.role.toLowerCase(),
+            shopName: workspace.shopName || parsed.shopName,
+            currency: workspace.currency || parsed.currency,
+          }
+          await syncOnlinePrefsFromServer(member.id).catch(() => {})
+        } else {
+          localStorage.removeItem(PERSISTED_AUTH_USER_KEY)
+          await openGuestWorkspace()
+        }
+        loading.value = false
+        return
+      }
       if (parsed && parsed.id && parsed.id !== 'guest') {
         cachedUser = parsed
         user.value = parsed
@@ -350,28 +383,63 @@ async function signOut(): Promise<void> {
   }
 }
 
-async function handleStaffLoginSuccess(signedInUser: any): Promise<void> {
+async function handleStaffLoginSuccess(signedInUser: Omit<User, 'shopId'> & { shopId?: string }): Promise<void> {
+  const normalizedUser: User = { ...signedInUser, shopId: signedInUser.shopId ?? '' }
+  initialWorkspacePage.value = undefined
+  initialWorkspaceSettingsTab.value = undefined
+  claimNotice.value = ''
+  if (normalizedUser.shopId === 'guest-device') {
+    setApiMode('guest')
+    guestMode.value = true
+    user.value = normalizedUser
+    if (typeof localStorage !== 'undefined') {
+      if (normalizedUser.id === 'guest') {
+        localStorage.removeItem(PERSISTED_AUTH_USER_KEY)
+      } else {
+        localStorage.setItem(PERSISTED_AUTH_USER_KEY, JSON.stringify(normalizedUser))
+      }
+    }
+    await syncOnlinePrefsFromServer(normalizedUser.id).catch(() => {})
+    return
+  }
+
   const prevShopId = user.value?.shopId
+  setApiMode('cloud')
   guestMode.value = false
   demoMode.value = false
-  user.value = signedInUser
+  user.value = normalizedUser
   if (typeof localStorage !== 'undefined') {
-    localStorage.setItem(PERSISTED_AUTH_USER_KEY, JSON.stringify(signedInUser))
-    if (signedInUser?.shopId && signedInUser.shopId !== 'guest') {
-      localStorage.setItem('cm_retailos_terminal_shop_id_v1', signedInUser.shopId)
+    localStorage.setItem(PERSISTED_AUTH_USER_KEY, JSON.stringify(normalizedUser))
+    if (normalizedUser.shopId && normalizedUser.shopId !== 'guest') {
+      localStorage.setItem('cm_retailos_terminal_shop_id_v1', normalizedUser.shopId)
     }
   }
-  if (prevShopId && prevShopId !== signedInUser?.shopId) {
+  if (prevShopId && prevShopId !== normalizedUser.shopId) {
     clearApiSwrCache()
   }
   clearSignedInUserLocalData()
-  await syncOnlinePrefsFromServer(signedInUser.id).catch(() => {})
+  await syncOnlinePrefsFromServer(normalizedUser.id).catch(() => {})
+}
+
+async function handleExitGuestStaff(settingsTab?: string): Promise<void> {
+  if (typeof localStorage !== 'undefined') {
+    localStorage.removeItem(PERSISTED_AUTH_USER_KEY)
+  }
+  claimNotice.value = ''
+  if (settingsTab) {
+    initialWorkspacePage.value = 'settings'
+    initialWorkspaceSettingsTab.value = settingsTab
+  } else {
+    initialWorkspacePage.value = undefined
+    initialWorkspaceSettingsTab.value = undefined
+  }
+  await openGuestWorkspace()
 }
 
 onMounted(() => {
   applyOnlinePrefsToDom()
   void openWorkspace()
-  void autoConnectSavedBluetoothPrinter().catch(() => {})
+  void autoConnectSavedDirectPrinters().catch(() => {})
 })
 </script>
 
@@ -384,8 +452,12 @@ onMounted(() => {
       :guest-mode="guestMode"
       :demo-mode="demoMode"
       :claim-notice="claimNotice"
+      :initial-page="initialWorkspacePage"
+      :initial-settings-tab="initialWorkspaceSettingsTab"
       @connect-google="beginGoogleConnect"
       @staff-login-success="handleStaffLoginSuccess"
+      @exit-guest-staff="handleExitGuestStaff"
+      @dismiss-claim-notice="claimNotice = ''"
       @sign-out="signOut"
       @user-updated="user = { ...user, ...$event }"
     />
