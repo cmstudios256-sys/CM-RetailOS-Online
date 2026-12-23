@@ -759,7 +759,7 @@ onUnmounted(() => {
             <span></span>Offline
           </span>
           <span v-else class="connection-chip" :class="{ connected: !isGuest }">
-            <span></span>{{ isGuest ? 'Not connected' : `Connected as ${user.googleEmail || user.email}` }}
+            <span></span>{{ isGuest ? 'Not connected' : user.role.toLowerCase() === 'cashier' ? 'Connected' : `Connected as ${user.googleEmail || user.email}` }}
           </span>
           <button v-if="isGuest && user.role.toLowerCase() === 'owner'" type="button" class="connect-google-button" @click="emit('connect-google', activePage)">
             <svg class="google-icon" viewBox="0 0 24 24" width="14" height="14" style="margin-right: 5px; flex-shrink: 0;">
