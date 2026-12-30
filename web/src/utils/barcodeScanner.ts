@@ -1,3 +1,36 @@
+export type ScannerHardwareTrigger = 'either_volume' | 'volume_up' | 'volume_down' | 'off'
+
+export function matchesScannerTriggerKey(
+  event: KeyboardEvent,
+  trigger: ScannerHardwareTrigger = 'either_volume',
+): boolean {
+  if (trigger === 'off' || event.repeat) return false
+
+  const key = event.key
+  const code = event.code
+  const keyCode = event.keyCode || event.which
+
+  const isVolumeUp =
+    key === 'AudioVolumeUp'
+    || key === 'VolumeUp'
+    || code === 'AudioVolumeUp'
+    || code === 'VolumeUp'
+    || keyCode === 175
+    || keyCode === 24
+
+  const isVolumeDown =
+    key === 'AudioVolumeDown'
+    || key === 'VolumeDown'
+    || code === 'AudioVolumeDown'
+    || code === 'VolumeDown'
+    || keyCode === 174
+    || keyCode === 25
+
+  if (trigger === 'volume_up') return isVolumeUp
+  if (trigger === 'volume_down') return isVolumeDown
+  return isVolumeUp || isVolumeDown
+}
+
 export type BarcodeScannerCapabilities = {
   torchSupported: boolean
   torchOn: boolean

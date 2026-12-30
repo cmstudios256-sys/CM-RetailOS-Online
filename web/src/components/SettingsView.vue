@@ -193,6 +193,7 @@ const appSettings = ref({
     previewPosImagesOnHover: true,
     showPosImages: true,
     hideOutOfStock: false,
+    scannerHardwareTrigger: (readOnlinePrefs().applicationSettings?.scannerHardwareTrigger || 'either_volume') as 'either_volume' | 'volume_up' | 'volume_down' | 'off',
   },
   localizationSettings: {
     dateFormat: 'Aug 15, 2026',
@@ -429,7 +430,7 @@ const filteredSettingsMenu = computed(() => {
   return settingsMenu.map(category => ({
     ...category,
     items: category.items.filter(item => {
-      if (isMobile.value && (item.id === 'appearance-theme' || item.id === 'pos-config' || item.id === 'users-staff')) {
+      if (isMobile.value && (item.id === 'appearance-theme' || item.id === 'users-staff')) {
         return false
       }
       return true
@@ -439,7 +440,7 @@ const filteredSettingsMenu = computed(() => {
 
 watch(isMobile, (mobile) => {
   if (mobile) {
-    if (activeTab.value === 'appearance-theme' || activeTab.value === 'pos-config' || activeTab.value === 'users-staff') {
+    if (activeTab.value === 'appearance-theme' || activeTab.value === 'users-staff') {
       activeTab.value = 'business-info'
     }
     appSettings.value.applicationSettings.autoClearCart = true
@@ -2791,10 +2792,36 @@ onUnmounted(() => {
       </template>
 
       <!-- POS Configuration -->
-      <template v-else-if="!isMobile && activeTab === 'pos-config'">
+      <template v-else-if="activeTab === 'pos-config'">
         <div class="form-grid">
+          <!-- Barcode Scanner Hardware Trigger -->
+          <div class="form-card full-width">
+            <div class="card-header">
+              <h3>Barcode Scanner Trigger</h3>
+            </div>
+            <div class="card-body">
+              <div class="input-group full-width">
+                <label for="scanner-hardware-trigger">Quick-Open Camera Scanner Button</label>
+                <select
+                  id="scanner-hardware-trigger"
+                  v-model="appSettings.applicationSettings.scannerHardwareTrigger"
+                  class="mobile-country-select"
+                  @change="handleGeneralAppSettingChange"
+                >
+                  <option value="either_volume">Either Volume Button (Volume Up or Down)</option>
+                  <option value="volume_up">Volume Up Button Only</option>
+                  <option value="volume_down">Volume Down Button Only</option>
+                  <option value="off">Off (Tap Scan Button Only)</option>
+                </select>
+                <span class="toggle-desc" style="margin-top: 6px; display: block;">
+                  Press the selected volume button on POS or Product Editor to open or close the camera barcode scanner without tapping the screen. Note: works on handheld POS devices, Bluetooth remotes, and native wrappers that forward volume keys to the browser; standard iOS Safari and Android Chrome reserve physical volume keys for system audio.
+                </span>
+              </div>
+            </div>
+          </div>
+
           <!-- Checkout Workflow -->
-          <div class="form-card">
+          <div v-if="!isMobile" class="form-card">
             <div class="card-header">
               <h3>Checkout Workflow</h3>
             </div>
@@ -2860,7 +2887,7 @@ onUnmounted(() => {
           </div>
 
           <!-- Display -->
-          <div class="form-card">
+          <div v-if="!isMobile" class="form-card">
             <div class="card-header">
               <h3>Display</h3>
             </div>

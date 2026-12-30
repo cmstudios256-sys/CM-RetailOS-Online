@@ -30,6 +30,7 @@ import {
 import {
   SUPPORTED_BARCODE_TYPE_LABELS,
   inferBarcodeTypeLabel,
+  matchesScannerTriggerKey,
   startBarcodeScanner,
   type BarcodeScannerCapabilities,
   type BarcodeScannerSession,
@@ -39,6 +40,7 @@ import {
   formatMoney,
   formatQuantity,
   readCachedGet,
+  readOnlinePrefs,
   type Product,
   type ProductInput,
 } from '../api'
@@ -304,6 +306,19 @@ function handleGlobalKeydown(event: KeyboardEvent) {
   if (event.key === 'Escape' && cameraOpen.value) {
     closeBarcodeCamera()
     return
+  }
+
+  if (showForm.value) {
+    const scannerTrigger = readOnlinePrefs().applicationSettings?.scannerHardwareTrigger ?? 'either_volume'
+    if (matchesScannerTriggerKey(event, scannerTrigger)) {
+      event.preventDefault()
+      if (cameraOpen.value) {
+        closeBarcodeCamera()
+      } else if (cameraSupported.value) {
+        void openBarcodeCamera()
+      }
+      return
+    }
   }
 
   const activeTag = document.activeElement?.tagName

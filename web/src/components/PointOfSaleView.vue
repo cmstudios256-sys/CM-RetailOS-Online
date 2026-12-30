@@ -24,6 +24,7 @@ import {
 } from '@lucide/vue'
 import {
   findProductByScannedCode,
+  matchesScannerTriggerKey,
   startBarcodeScanner,
   type BarcodeScannerCapabilities,
   type BarcodeScannerSession,
@@ -580,6 +581,17 @@ function handleGlobalKeydown(event: KeyboardEvent) {
   }
   if (event.key === 'Escape' && mobileCartOpen.value) {
     mobileCartOpen.value = false
+    return
+  }
+
+  const scannerTrigger = onlinePrefs.value.applicationSettings?.scannerHardwareTrigger ?? 'either_volume'
+  if (matchesScannerTriggerKey(event, scannerTrigger)) {
+    event.preventDefault()
+    if (cameraOpen.value) {
+      closeBarcodeCamera()
+    } else if (cameraSupported.value) {
+      void openBarcodeCamera()
+    }
     return
   }
 
