@@ -9,6 +9,9 @@
     "preview": "vite preview --host 127.0.0.1"
   },
   "dependencies": {
+    "@capacitor/android": "^9.2.1",
+    "@capacitor/cli": "^9.2.1",
+    "@capacitor/core": "^9.2.1",
     "@lucide/vue": "^1.65.0",
     "@tanstack/vue-virtual": "^3.13.51",
     "@zxing/browser": "^0.2.1",

@@ -59,11 +59,13 @@ import {
   sendTestToDirectPrinter,
 } from '../utils/directPrinter'
 import { useMobileOrTabletBreakpoint, usePhoneBreakpoint } from '../utils/breakpoints'
+import { isAndroidNativeWrapper } from '../utils/barcodeScanner'
 import CustomSelect from './CustomSelect.vue'
 
 const { isPhone } = usePhoneBreakpoint()
 const { isMobileOrTablet } = useMobileOrTabletBreakpoint()
 const isMobile = computed(() => isMobileOrTablet.value || isPhone.value)
+const showNativeScannerTrigger = computed(() => isAndroidNativeWrapper())
 const webBluetoothSupported = computed(() => isWebBluetoothSupported())
 const isIosBrowser = computed(() => {
   if (typeof navigator === 'undefined') return false
@@ -2795,7 +2797,7 @@ onUnmounted(() => {
       <template v-else-if="activeTab === 'pos-config'">
         <div class="form-grid">
           <!-- Barcode Scanner Hardware Trigger -->
-          <div class="form-card full-width">
+          <div v-if="showNativeScannerTrigger" class="form-card full-width">
             <div class="card-header">
               <h3>Barcode Scanner Trigger</h3>
             </div>
@@ -2814,7 +2816,7 @@ onUnmounted(() => {
                   <option value="off">Off (Tap Scan Button Only)</option>
                 </select>
                 <span class="toggle-desc" style="margin-top: 6px; display: block;">
-                  Press the selected volume button on POS or Product Editor to open or close the camera barcode scanner without tapping the screen. Note: works on handheld POS devices, Bluetooth remotes, and native wrappers that forward volume keys to the browser; standard iOS Safari and Android Chrome reserve physical volume keys for system audio.
+                  Press the selected Android volume button on POS or Product Editor to open or close the camera barcode scanner. iPhone and iPad use the on-screen Scan button.
                 </span>
               </div>
             </div>

@@ -1,5 +1,23 @@
 export type ScannerHardwareTrigger = 'either_volume' | 'volume_up' | 'volume_down' | 'off'
 
+export function isAndroidNativeWrapper(): boolean {
+  const capacitor = (globalThis as typeof globalThis & { Capacitor?: { isNativePlatform?: () => boolean; getPlatform?: () => string } }).Capacitor
+  return capacitor?.isNativePlatform?.() === true && capacitor.getPlatform?.() === 'android'
+}
+
+export function matchesNativeVolumeTrigger(button: 'volume_up' | 'volume_down', trigger: ScannerHardwareTrigger): boolean {
+  return trigger !== 'off' && (trigger === 'either_volume' || trigger === button)
+}
+
+export function addNativeVolumeListener(handler: (button: 'volume_up' | 'volume_down') => void): () => void {
+  const listener = (event: Event) => {
+    const button = (event as CustomEvent<{ button?: string }>).detail?.button
+    if (button === 'volume_up' || button === 'volume_down') handler(button)
+  }
+  window.addEventListener('cm-retailos-volume-button', listener)
+  return () => window.removeEventListener('cm-retailos-volume-button', listener)
+}
+
 export function matchesScannerTriggerKey(
   event: KeyboardEvent,
   trigger: ScannerHardwareTrigger = 'either_volume',
