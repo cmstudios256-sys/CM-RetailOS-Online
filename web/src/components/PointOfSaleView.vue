@@ -24,9 +24,6 @@ import {
 } from '@lucide/vue'
 import {
   findProductByScannedCode,
-  isAndroidNativeWrapper,
-  matchesNativeVolumeTrigger,
-  matchesScannerTriggerKey,
   startBarcodeScanner,
   type BarcodeScannerCapabilities,
   type BarcodeScannerSession,
@@ -586,18 +583,6 @@ function handleGlobalKeydown(event: KeyboardEvent) {
     return
   }
 
-  const scannerTrigger = onlinePrefs.value.applicationSettings?.scannerHardwareTrigger ?? 'either_volume'
-  if (matchesScannerTriggerKey(event, scannerTrigger)) {
-    event.preventDefault()
-    if (cameraOpen.value) {
-      closeBarcodeCamera()
-    } else if (cameraSupported.value) {
-      void openBarcodeCamera()
-    }
-    return
-  }
-
-
   const activeTag = document.activeElement?.tagName
   if (activeTag === 'TEXTAREA' || activeTag === 'SELECT') return
   // If focused on a non-search input (e.g. discount, customer name), allow normal typing
@@ -634,15 +619,6 @@ function handleGlobalKeydown(event: KeyboardEvent) {
   }
   lastKeyTime = now
 }
-
-function handleNativeVolumeButton(button: 'volume_up' | 'volume_down') {
-  if (!isAndroidNativeWrapper()) return
-  const trigger = onlinePrefs.value.applicationSettings?.scannerHardwareTrigger ?? 'either_volume'
-  if (!matchesNativeVolumeTrigger(button, trigger)) return
-  if (cameraOpen.value) closeBarcodeCamera()
-  else if (cameraSupported.value) void openBarcodeCamera()
-}
-let removeNativeVolumeListener: (() => void) | null = null
 
 function changeQuantity(item: CartItem, nextQuantity: number) {
   if (!Number.isFinite(nextQuantity) || nextQuantity <= 0) {
@@ -830,15 +806,10 @@ onMounted(() => {
   updatePosGridColumns()
   window.addEventListener('resize', updatePosGridColumns)
   window.addEventListener('keydown', handleGlobalKeydown)
-  const nativeVolumeHandler = (event: Event) => handleNativeVolumeButton((event as CustomEvent<{button: 'volume_up' | 'volume_down'}>).detail.button)
-  window.addEventListener('cm-retailos-volume-button', nativeVolumeHandler)
-  removeNativeVolumeListener = () => window.removeEventListener('cm-retailos-volume-button', nativeVolumeHandler)
   window.addEventListener('online-prefs-updated', handlePrefsUpdated)
 })
 
 onUnmounted(() => {
-  removeNativeVolumeListener?.()
-  removeNativeVolumeListener = null
   closeBarcodeCamera()
   window.removeEventListener('resize', updatePosGridColumns)
   window.removeEventListener('keydown', handleGlobalKeydown)

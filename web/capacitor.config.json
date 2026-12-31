@@ -1,9 +1,0 @@
-{
-  "appId": "com.cmstudiosug.retailos",
-  "appName": "CM RetailOS Online",
-  "webDir": "dist",
-  "bundledWebRuntime": false,
-  "server": {
-    "androidScheme": "https"
-  }
-}

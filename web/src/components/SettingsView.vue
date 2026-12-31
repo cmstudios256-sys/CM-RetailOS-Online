@@ -59,13 +59,11 @@ import {
   sendTestToDirectPrinter,
 } from '../utils/directPrinter'
 import { useMobileOrTabletBreakpoint, usePhoneBreakpoint } from '../utils/breakpoints'
-import { isAndroidNativeWrapper } from '../utils/barcodeScanner'
 import CustomSelect from './CustomSelect.vue'
 
 const { isPhone } = usePhoneBreakpoint()
 const { isMobileOrTablet } = useMobileOrTabletBreakpoint()
 const isMobile = computed(() => isMobileOrTablet.value || isPhone.value)
-const showNativeScannerTrigger = computed(() => isAndroidNativeWrapper())
 const webBluetoothSupported = computed(() => isWebBluetoothSupported())
 const isIosBrowser = computed(() => {
   if (typeof navigator === 'undefined') return false
@@ -195,7 +193,6 @@ const appSettings = ref({
     previewPosImagesOnHover: true,
     showPosImages: true,
     hideOutOfStock: false,
-    scannerHardwareTrigger: (readOnlinePrefs().applicationSettings?.scannerHardwareTrigger || 'either_volume') as 'either_volume' | 'volume_up' | 'volume_down' | 'off',
   },
   localizationSettings: {
     dateFormat: 'Aug 15, 2026',
@@ -2797,31 +2794,6 @@ onUnmounted(() => {
       <template v-else-if="activeTab === 'pos-config'">
         <div class="form-grid">
           <!-- Barcode Scanner Hardware Trigger -->
-          <div v-if="showNativeScannerTrigger" class="form-card full-width">
-            <div class="card-header">
-              <h3>Barcode Scanner Trigger</h3>
-            </div>
-            <div class="card-body">
-              <div class="input-group full-width">
-                <label for="scanner-hardware-trigger">Quick-Open Camera Scanner Button</label>
-                <select
-                  id="scanner-hardware-trigger"
-                  v-model="appSettings.applicationSettings.scannerHardwareTrigger"
-                  class="mobile-country-select"
-                  @change="handleGeneralAppSettingChange"
-                >
-                  <option value="either_volume">Either Volume Button (Volume Up or Down)</option>
-                  <option value="volume_up">Volume Up Button Only</option>
-                  <option value="volume_down">Volume Down Button Only</option>
-                  <option value="off">Off (Tap Scan Button Only)</option>
-                </select>
-                <span class="toggle-desc" style="margin-top: 6px; display: block;">
-                  Press the selected Android volume button on POS or Product Editor to open or close the camera barcode scanner. iPhone and iPad use the on-screen Scan button.
-                </span>
-              </div>
-            </div>
-          </div>
-
           <!-- Checkout Workflow -->
           <div v-if="!isMobile" class="form-card">
             <div class="card-header">

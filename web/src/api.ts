@@ -271,7 +271,6 @@ export type OnlineSettingsPrefs = {
     previewPosImagesOnHover?: boolean
     showPosImages?: boolean
     hideOutOfStock?: boolean
-    scannerHardwareTrigger?: 'either_volume' | 'volume_up' | 'volume_down' | 'off'
   }
   localizationSettings?: {
     dateFormat?: string
