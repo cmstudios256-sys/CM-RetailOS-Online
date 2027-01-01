@@ -429,7 +429,7 @@ const filteredSettingsMenu = computed(() => {
   return settingsMenu.map(category => ({
     ...category,
     items: category.items.filter(item => {
-      if (isMobile.value && (item.id === 'appearance-theme' || item.id === 'users-staff')) {
+      if (isMobile.value && ['appearance-theme', 'users-staff', 'pos-config'].includes(item.id)) {
         return false
       }
       return true
@@ -439,7 +439,7 @@ const filteredSettingsMenu = computed(() => {
 
 watch(isMobile, (mobile) => {
   if (mobile) {
-    if (activeTab.value === 'appearance-theme' || activeTab.value === 'users-staff') {
+    if (['appearance-theme', 'users-staff', 'pos-config'].includes(activeTab.value)) {
       activeTab.value = 'business-info'
     }
     appSettings.value.applicationSettings.autoClearCart = true
